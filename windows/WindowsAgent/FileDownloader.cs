@@ -258,9 +258,7 @@ namespace WindowsAgent
 
                             fileStream,
 
-                            bytesRead => onProgress?.Invoke(bytesRead, info.Size),
-
-                            ct);
+                            bytesRead => onProgress?.Invoke(bytesRead, info.Size), ct, info.Size > 0 ? Math.Min(info.Size, FileUploader.MaxTransferBytes) : FileUploader.MaxTransferBytes);
 
                     }
 
@@ -340,6 +338,7 @@ namespace WindowsAgent
 
                 await SendDeleteCompletionAsync(info.Token, "completed");
 
+                lock (_enqueuedTokens) { _enqueuedTokens.Remove(info.Token); }
                 return true;
 
             }

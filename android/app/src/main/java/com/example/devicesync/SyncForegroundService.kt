@@ -185,8 +185,8 @@ class SyncForegroundService : Service() {
         val pendingConnectionRequest = kotlinx.coroutines.flow.MutableStateFlow<ConnectionRequest?>(null)
 
         val connectedClientsCount: Int
-
-            get() = _connectedClients.values.count { it.isApproved && it.crypto.isEstablished }
+            get() = _connectedClients.values.count { it.isApproved && it.crypto.isEstablished } +
+                (if (peerClientManager?.isAuthenticated == true) 1 else 0)
 
         /**
 
@@ -586,19 +586,17 @@ class SyncForegroundService : Service() {
             while (isActive) {
                 delay(8_000L)
                 val client = peerClientManager ?: continue
-                if (connectedClientsCount > 0 || client.manuallyDisconnected || client.wasRejectedByPeer) {
+                if (connectedClientsCount > 0 || client.isConnected || client.isAuthenticated || client.manuallyDisconnected || client.wasRejectedByPeer) {
                     deferCount = 0
                     continue
                 }
                 // Do not fight as client if we are currently hosting a local hotspot AP
                 if (isLocalHotspotInterfaceActive()) continue
 
-                val candidates = mutableListOf<String>()
-                StoragePreferences.getLastPeerIp(applicationContext)?.let { candidates.add(it) }
-                candidates.addAll(listOf("192.168.43.1", "192.168.49.1"))
+                val candidates = client.getGatewayCandidates()
 
                 var connected = false
-                for (ip in candidates.distinct()) {
+                for (ip in candidates) {
                     val peer = client.probePeerHello(ip, timeoutMs = 600) ?: continue
                     val isTrusted = peer.deviceId.isNotEmpty() && trustedDeviceDao.countById(peer.deviceId) > 0
                     // Connect immediately to hotspot hosts, or to trusted Android/peer devices respecting tie-breaker
@@ -1317,7 +1315,7 @@ class SyncForegroundService : Service() {
 
     }
 
-    private suspend fun routeMessage(sessionId: String, rawJson: String) {
+    private suspend fun routeMessage(sessionId: String, rawJson: String, isDecrypted: Boolean = false) {
 
         val jsonObj = try {
 
@@ -1456,12 +1454,12 @@ class SyncForegroundService : Service() {
 
                 val decrypted = clientSession.crypto.decrypt(encryptedPayload)
 
-                routeMessage(sessionId, decrypted)
+                routeMessage(sessionId, decrypted, isDecrypted = true)
 
             }
 
             "clipboard" -> {
-                if (!clientSession.isApproved) return
+                if (!clientSession.isApproved || !isDecrypted) return
                 val clipboardId = jsonObj.get("clipboardId")?.asString ?: return
                 val source = jsonObj.get("source")?.asString ?: return
                 val senderDeviceId = jsonObj.get("senderDeviceId")?.asString
@@ -1484,7 +1482,7 @@ class SyncForegroundService : Service() {
 
             null -> {
 
-                if (!clientSession.isApproved) return
+                if (!clientSession.isApproved || !isDecrypted) return
 
                 val payload = gson.fromJson(rawJson, ClipboardPayload::class.java)
 
@@ -1534,7 +1532,7 @@ class SyncForegroundService : Service() {
 
             updateNotification("Received: ${content.take(30)}...")
 
-            showClipboardReceivedNotification(content)
+            showClipboardReceivedNotification(content, source)
 
         }
 
@@ -1728,7 +1726,7 @@ class SyncForegroundService : Service() {
 
     }
 
-    private fun showClipboardReceivedNotification(content: String) {
+    private fun showClipboardReceivedNotification(content: String, sourceLabel: String = "Peer") {
 
         val copyIntent = Intent(this, ClipboardCopyActivity::class.java).apply {
 
@@ -1770,7 +1768,7 @@ class SyncForegroundService : Service() {
 
         val notification = NotificationCompat.Builder(this, CLIPBOARD_CHANNEL_ID)
 
-            .setContentTitle("📋 Windows Clipboard")
+            .setContentTitle("📋 $sourceLabel Clipboard")
 
             .setContentText(content)
 

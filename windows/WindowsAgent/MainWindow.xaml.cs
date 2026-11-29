@@ -49,7 +49,7 @@ public partial class MainWindow : Window
 
         ActiveTransfersList.ItemsSource = App.TransferQueue.Items;
         App.TransferQueue.ActiveStateChanged += hasActive =>
-            Dispatcher.Invoke(() =>
+            Dispatcher.BeginInvoke(() =>
                 ActiveTransfersPanel.Visibility = hasActive ? Visibility.Visible : Visibility.Collapsed);
         App.TransferQueue.StatusChanged += OnStatusChanged;
 
@@ -68,10 +68,10 @@ public partial class MainWindow : Window
         App.PeerServer.StatusChanged += OnStatusChanged;
         App.PeerServer.FileReceived += OnFileTransferCompleted;
         App.PeerServer.FileSent += OnFileTransferCompleted;
-        App.PeerServer.ClientsChanged += () => Dispatcher.Invoke(() => OnStatusChanged(StatusText.Text));
+        App.PeerServer.ClientsChanged += () => Dispatcher.BeginInvoke(() => OnStatusChanged(StatusText.Text));
         App.PeerServer.ApprovalRequested += OnPeerApprovalRequested;
 
-        App.StorageSettings.DownloadPathChanged += path => Dispatcher.Invoke(() => DownloadPathText.Text = path);
+        App.StorageSettings.DownloadPathChanged += path => Dispatcher.BeginInvoke(() => DownloadPathText.Text = path);
 
         Loaded += OnWindowLoaded;
         Closed += OnWindowClosed;
@@ -103,12 +103,12 @@ public partial class MainWindow : Window
     private async void OnLocalClipboardChanged(string text)
     {
         await App.SyncEngine.OnWindowsClipboardChangedAsync(text);
-        Dispatcher.Invoke(RefreshHistory);
+        _ = Dispatcher.BeginInvoke(RefreshHistory);
     }
 
     private void OnClipboardReceived(string content)
     {
-        Dispatcher.Invoke(RefreshHistory);
+        _ = Dispatcher.BeginInvoke(RefreshHistory);
     }
 
     private async void OnSendCurrentClipboardClicked(object sender, RoutedEventArgs e)
@@ -284,7 +284,7 @@ public partial class MainWindow : Window
 
     private void OnFileTransferCompleted(TransferEntry entry)
     {
-        Dispatcher.Invoke(RefreshTransfers);
+        _ = Dispatcher.BeginInvoke(RefreshTransfers);
     }
 
     private void OnStatusChanged(string status)

@@ -283,6 +283,7 @@ class SyncViewModel(application: Application) : AndroidViewModel(application) {
         )
 
         if (inserted) {
+            SyncForegroundService.markLocalClipboardWrite(text)
             val ctx = getApplication<Application>()
             val payload = ClipboardPayload(
                 clipboardId = newId,

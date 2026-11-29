@@ -230,8 +230,15 @@ class ShareReceiverViewModel(application: Application) : AndroidViewModel(applic
                     val text = intent.getStringExtra(Intent.EXTRA_TEXT)
                     if (!text.isNullOrBlank()) {
                         ensureSyncServiceRunning()
+                        val app = getApplication<Application>()
                         val newId = UUID.randomUUID().toString()
-                        val payload = ClipboardPayload(newId, "android", text)
+                        val payload = ClipboardPayload(
+                            clipboardId = newId,
+                            source = "android",
+                            content = text,
+                            senderDeviceId = com.example.devicesync.data.StoragePreferences.getOrCreateDeviceId(app),
+                            senderName = com.example.devicesync.data.StoragePreferences.getDeviceName(app)
+                        )
                         withContext(Dispatchers.IO) {
                             try {
                                 val db = SyncDatabase.getInstance(getApplication())

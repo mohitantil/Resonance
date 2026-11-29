@@ -324,11 +324,14 @@ namespace WindowsAgent
                 if (header.Method == "POST" && path == "/upload")
                 {
                     await HandlePostUploadAsync(bodyStream, netStream, header, ct);
+                    try { client.Client.Shutdown(SocketShutdown.Send); } catch { }
+                    await Task.Delay(30, ct);
                     client.Close();
                     return;
                 }
 
                 await WriteJsonResponseAsync(netStream, 404, "Not Found", """{"error":"not found"}""");
+                try { client.Client.Shutdown(SocketShutdown.Send); } catch { }
                 client.Close();
             }
             catch (Exception ex)
@@ -415,7 +418,10 @@ namespace WindowsAgent
                         result = await ws.ReceiveAsync(new ArraySegment<byte>(buf), ct);
                         Volatile.Write(ref session.LastReceiveTick, Environment.TickCount64);
                         if (result.MessageType == WebSocketMessageType.Close)
+                        {
+                            try { await ws.CloseOutputAsync(result.CloseStatus ?? WebSocketCloseStatus.NormalClosure, result.CloseStatusDescription ?? "", CancellationToken.None); } catch { }
                             return;
+                        }
                         msgMs.Write(buf, 0, result.Count);
                     } while (!result.EndOfMessage);
 
@@ -434,6 +440,13 @@ namespace WindowsAgent
             {
                 _sessions.TryRemove(session.SessionId, out _);
                 session.Crypto.Reset();
+                if (_sessions.IsEmpty)
+                {
+                    foreach (var kv in _stagedTransfers.ToArray())
+                    {
+                        kv.Value.Completion.TrySetResult(false);
+                    }
+                }
                 ClientsChanged?.Invoke();
                 StatusChanged?.Invoke(ConnectedClientsCount > 0 || _syncEngine.IsConnected
                     ? "Connected ✓"
@@ -632,6 +645,7 @@ namespace WindowsAgent
             catch (Exception ex)
             {
                 Debug.WriteLine($"PeerServer stream interrupted for {token}: {ex.Message}");
+                staged.Completion.TrySetResult(false);
             }
         }
 
@@ -718,6 +732,7 @@ namespace WindowsAgent
                 {
                     if (encMode == "CHUNKED_AES_GCM")
                     {
+                        var maxAllowed = fileSize > 0 ? Math.Min(fileSize, FileUploader.MaxTransferBytes) : FileUploader.MaxTransferBytes;
                         totalWritten = await session.Crypto.DecryptStreamChunkedAsync(
                             inputStream,
                             fs,
@@ -730,7 +745,8 @@ namespace WindowsAgent
                                     StatusChanged?.Invoke($"Receiving {safeName}: {pct}%");
                                 }
                             },
-                            ct);
+                            ct,
+                            maxPlainBytes: maxAllowed);
                     }
                     else
                     {
@@ -754,6 +770,13 @@ namespace WindowsAgent
 
                 if (fileSize > 0 && totalWritten != fileSize)
                     throw new IOException($"Incomplete upload: expected {fileSize}, got {totalWritten}");
+
+                // Drain trailing HTTP chunked 0-terminator (\r\n0\r\n\r\n) before sending response so Winsock won't emit TCP RST on close
+                if (te.Contains("chunked", StringComparison.OrdinalIgnoreCase))
+                {
+                    var tailBuf = new byte[64];
+                    while (await inputStream.ReadAsync(tailBuf, ct) > 0) { }
+                }
 
                 await FileDownloader.MoveFileWithRetryAsync(partPath, finalPath, ct);
 
@@ -815,11 +838,12 @@ namespace WindowsAgent
             try
             {
                 if (session.WebSocket.State == WebSocketState.Open || session.WebSocket.State == WebSocketState.CloseReceived)
-                    await session.WebSocket.CloseAsync(status, desc, CancellationToken.None);
+                {
+                    using var cts = new CancellationTokenSource(1000);
+                    await session.WebSocket.CloseOutputAsync(status, desc, cts.Token);
+                }
             }
             catch { }
-            try { session.WebSocket.Abort(); } catch { }
-            try { session.WebSocket.Dispose(); } catch { }
         }
 
         private static bool IsHotspotIp(string ip)

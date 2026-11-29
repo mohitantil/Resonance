@@ -24,8 +24,9 @@ namespace WindowsAgent
         private readonly SemaphoreSlim _sendLock = new(1, 1);
         private long _lastReceiveTick;
 
-        private string? _lastClipboardContent;
+        private volatile string? _lastClipboardContent;
         private string? _pendingOutboundClipboard = null;
+        private string? _pendingOutboundClipboardId = null;
 
         public event Action<string>? StatusChanged;
         public event Action<string>? ClipboardReceived;
@@ -172,14 +173,17 @@ namespace WindowsAgent
             await SendClipboardTextAsync(text);
         }
 
-        public async Task<bool> SendClipboardTextAsync(string text)
+        public async Task<bool> SendClipboardTextAsync(string text, string? existingClipboardId = null)
         {
             if (string.IsNullOrEmpty(text)) return false;
 
             _lastClipboardContent = text;
-            var clipboardId = Guid.NewGuid().ToString();
+            var clipboardId = existingClipboardId ?? Guid.NewGuid().ToString();
             var timestamp = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
-            _db.InsertItem(clipboardId, "windows", text, timestamp);
+            if (existingClipboardId == null)
+            {
+                _db.InsertItem(clipboardId, "windows", text, timestamp);
+            }
 
             var innerPayload = new
             {
@@ -223,11 +227,13 @@ namespace WindowsAgent
             {
                 StatusChanged?.Invoke($"Sent: {text[..Math.Min(text.Length, 30)]}...");
                 _pendingOutboundClipboard = null;
+                _pendingOutboundClipboardId = null;
                 return true;
             }
             else
             {
                 _pendingOutboundClipboard = text;
+                _pendingOutboundClipboardId = clipboardId;
                 _lastClipboardContent = null;
                 StatusChanged?.Invoke($"Queued for send ({text[..Math.Min(text.Length, 20)]}...)");
                 return false;
@@ -239,7 +245,8 @@ namespace WindowsAgent
             if (!string.IsNullOrEmpty(_pendingOutboundClipboard))
             {
                 var queuedText = _pendingOutboundClipboard;
-                await SendClipboardTextAsync(queuedText);
+                var queuedId = _pendingOutboundClipboardId;
+                await SendClipboardTextAsync(queuedText, queuedId);
             }
         }
 
@@ -325,7 +332,7 @@ namespace WindowsAgent
             }
         }
 
-        private void RouteIncomingMessage(string json)
+        private void RouteIncomingMessage(string json, bool isDecrypted = false)
         {
             try
             {
@@ -362,7 +369,8 @@ namespace WindowsAgent
                             if (!string.IsNullOrEmpty(_pendingOutboundClipboard))
                             {
                                 var queuedText = _pendingOutboundClipboard;
-                                _ = Task.Run(() => SendClipboardTextAsync(queuedText));
+                                var queuedId = _pendingOutboundClipboardId;
+                                _ = Task.Run(() => SendClipboardTextAsync(queuedText, queuedId));
                             }
 
                             FilesAvailableReceived?.Invoke();
@@ -374,12 +382,13 @@ namespace WindowsAgent
                         if (encPayload != null && _crypto.IsEstablished)
                         {
                             var decrypted = _crypto.Decrypt(encPayload);
-                            RouteIncomingMessage(decrypted);
+                            RouteIncomingMessage(decrypted, isDecrypted: true);
                         }
                         break;
 
                     case "clipboard":
                     case null:
+                        if (!isDecrypted || !_crypto.IsEstablished) return;
                         if (obj["content"] != null || obj["clipboardId"] != null)
                         {
                             AcceptExternalClipboardPayload(obj);
@@ -387,6 +396,7 @@ namespace WindowsAgent
                         break;
 
                     case "files_available":
+                        if (!isDecrypted || !_crypto.IsEstablished) return;
                         FilesAvailableReceived?.Invoke();
                         break;
 

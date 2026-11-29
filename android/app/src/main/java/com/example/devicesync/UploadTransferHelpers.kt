@@ -115,6 +115,7 @@ internal fun isHotspotIp(
 ): Boolean {
     if (remoteIp.isNullOrBlank()) return false
     if (remoteIp.startsWith("192.168.43.") ||
+        remoteIp.startsWith("192.168.49.") ||
         remoteIp.startsWith("192.168.137.") ||
         remoteIp.startsWith("172.20.10.")
     ) {

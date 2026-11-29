@@ -135,19 +135,20 @@ class PeerClientManager(
         val myId = StoragePreferences.getOrCreateDeviceId(context)
 
         // 1. UDP Broadcast ping on port 7777
+        var udpSock: DatagramSocket? = null
         try {
-            val socket = DatagramSocket().apply { broadcast = true; soTimeout = 1000 }
+            udpSock = DatagramSocket().apply { broadcast = true; soTimeout = 1000 }
             val ping = "{\"type\":\"devicesync_ping\"}".toByteArray(Charsets.UTF_8)
-            socket.send(DatagramPacket(ping, ping.size, InetAddress.getByName("255.255.255.255"), PORT))
+            udpSock.send(DatagramPacket(ping, ping.size, InetAddress.getByName("255.255.255.255"), PORT))
             getSubnetBroadcastAddresses().forEach { bcast ->
-                try { socket.send(DatagramPacket(ping, ping.size, bcast, PORT)) } catch (_: Exception) {}
+                try { udpSock.send(DatagramPacket(ping, ping.size, bcast, PORT)) } catch (_: Exception) {}
             }
             val buf = ByteArray(1024)
             val deadline = System.currentTimeMillis() + 1100L
             while (System.currentTimeMillis() < deadline) {
                 try {
                     val pkt = DatagramPacket(buf, buf.size)
-                    socket.receive(pkt)
+                    udpSock.receive(pkt)
                     val ip = pkt.address.hostAddress ?: continue
                     if (isLocalIp(ip)) continue
                     val msg = String(pkt.data, 0, pkt.length, Charsets.UTF_8)
@@ -163,15 +164,14 @@ class PeerClientManager(
                     break
                 }
             }
-            socket.close()
         } catch (e: Exception) {
             Log.d(TAG, "UDP scan exception: ${e.message}")
+        } finally {
+            try { udpSock?.close() } catch (_: Exception) {}
         }
 
         // 2. Probe gateway / hotspot / saved peers directly in case UDP broadcast is blocked on AP isolation
-        val directCandidates = mutableSetOf<String>()
-        StoragePreferences.getLastPeerIp(context)?.let { directCandidates.add(it) }
-        directCandidates.addAll(listOf("192.168.43.1", "192.168.49.1", "192.168.137.1", "172.20.10.1"))
+        val directCandidates = getGatewayCandidates().toMutableSet()
         directCandidates.addAll(getLocalSubnetIps())
 
         val sem = Semaphore(24)
@@ -582,7 +582,7 @@ class PeerClientManager(
             }
 
             "files_available" -> {
-                if (isAuthenticated) fetchAndDownloadPendingTransfers()
+                if (isAuthenticated && isDecrypted) fetchAndDownloadPendingTransfers()
             }
 
             "pong" -> Unit
@@ -622,6 +622,18 @@ class PeerClientManager(
     private fun isLocalIp(ip: String): Boolean {
         if (ip == "127.0.0.1" || ip == "::1") return true
         return getLocalAddresses().any { it.hostAddress == ip }
+    }
+
+    fun getGatewayCandidates(): List<String> {
+        val candidates = LinkedHashSet<String>()
+        StoragePreferences.getLastPeerIp(context)?.let { candidates.add(it) }
+        for (addr in getLocalAddresses()) {
+            val bytes = addr.address
+            val gw = "${bytes[0].toInt() and 0xFF}.${bytes[1].toInt() and 0xFF}.${bytes[2].toInt() and 0xFF}.1"
+            if (gw != addr.hostAddress) candidates.add(gw)
+        }
+        candidates.addAll(listOf("192.168.43.1", "192.168.49.1", "192.168.137.1", "172.20.10.1"))
+        return candidates.filter { !isLocalIp(it) }
     }
 
     private fun getLocalAddresses(): List<Inet4Address> {

@@ -376,7 +376,7 @@ fun SendClipboardButton(
         )
         Spacer(modifier = Modifier.width(10.dp))
         Text(
-            text = "Send Clipboard to PC",
+            text = "Send Clipboard to Peer",
             color = SyncColors.Base,
             fontWeight = FontWeight.Bold,
             fontSize = 15.sp

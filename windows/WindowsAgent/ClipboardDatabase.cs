@@ -15,9 +15,9 @@ namespace WindowsAgent
         private const int MaxTransferItems = 20;
         private readonly string _connectionString;
 
-        public ClipboardDatabase()
+        public ClipboardDatabase(string? customDbPath = null)
         {
-            var dbPath = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "sync_database.db");
+            var dbPath = customDbPath ?? Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "sync_database.db");
             _connectionString = $"Data Source={dbPath};Default Timeout=5;Pooling=True";
             InitializeDatabase();
         }
