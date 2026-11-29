@@ -1,6 +1,6 @@
 package com.example.devicesync.crypto
 
-import android.util.Base64
+import java.util.Base64
 import android.util.Log
 import java.io.DataInputStream
 import java.io.DataOutputStream
@@ -51,19 +51,19 @@ class SessionCrypto {
         kpg.initialize(ECGenParameterSpec(EC_CURVE))
         localKeyPair = kpg.generateKeyPair()
         sharedSecret = null
-        Log.d(TAG, "Generated ECDHE P-256 key pair")
+        runCatching { Log.d(TAG, "Generated ECDHE P-256 key pair") }
     }
 
     fun getPublicKeyBase64(): String {
         val pub = localKeyPair?.public
             ?: throw IllegalStateException("Key pair not generated. Call generateKeyPair() first.")
-        return Base64.encodeToString(pub.encoded, Base64.NO_WRAP)
+        return Base64.getEncoder().encodeToString(pub.encoded)
     }
 
     fun deriveSharedSecret(remotePublicKeyBase64: String) {
         val priv = localKeyPair?.private
             ?: throw IllegalStateException("Key pair not generated.")
-        val remoteKeyBytes = Base64.decode(remotePublicKeyBase64, Base64.NO_WRAP)
+        val remoteKeyBytes = Base64.getDecoder().decode(remotePublicKeyBase64)
         val keySpec = X509EncodedKeySpec(remoteKeyBytes)
         val keyFactory = KeyFactory.getInstance(EC_ALGORITHM)
         val remotePublicKey = keyFactory.generatePublic(keySpec) as ECPublicKey
@@ -75,7 +75,7 @@ class SessionCrypto {
         val rawSecret = keyAgreement.generateSecret()
         val derivedKey = MessageDigest.getInstance("SHA-256").digest(rawSecret)
         sharedSecret = SecretKeySpec(derivedKey, AES_ALGORITHM)
-        Log.d(TAG, "ECDHE shared secret derived successfully")
+        runCatching { Log.d(TAG, "ECDHE shared secret derived successfully") }
     }
 
     fun encrypt(plaintext: String): String {
@@ -84,15 +84,15 @@ class SessionCrypto {
         cipher.init(Cipher.ENCRYPT_MODE, key)
         val iv = cipher.iv
         val ciphertext = cipher.doFinal(plaintext.toByteArray(Charsets.UTF_8))
-        return "${Base64.encodeToString(iv, Base64.NO_WRAP)}:${Base64.encodeToString(ciphertext, Base64.NO_WRAP)}"
+        return "${Base64.getEncoder().encodeToString(iv)}:${Base64.getEncoder().encodeToString(ciphertext)}"
     }
 
     fun decrypt(encryptedPayload: String): String {
         val key = sharedSecret ?: throw IllegalStateException("Shared secret not established.")
         val parts = encryptedPayload.split(":", limit = 2)
         if (parts.size != 2) throw IllegalArgumentException("Invalid encrypted payload format")
-        val iv = Base64.decode(parts[0], Base64.NO_WRAP)
-        val ciphertext = Base64.decode(parts[1], Base64.NO_WRAP)
+        val iv = Base64.getDecoder().decode(parts[0])
+        val ciphertext = Base64.getDecoder().decode(parts[1])
         val cipher = Cipher.getInstance(AES_GCM_TRANSFORMATION)
         cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(GCM_TAG_LENGTH_BITS, iv))
         return String(cipher.doFinal(ciphertext), Charsets.UTF_8)
@@ -152,6 +152,7 @@ class SessionCrypto {
     fun decryptStreamChunked(
         input: InputStream,
         output: OutputStream,
+        maxPlainBytes: Long = Long.MAX_VALUE,
         onBytesProcessed: (Long) -> Unit
     ): Long {
         val key = sharedSecret ?: throw IllegalStateException("Shared secret not established.")
@@ -175,6 +176,9 @@ class SessionCrypto {
             if (plainLen < 0 || plainLen > STREAM_CHUNK_SIZE) {
                 throw SecurityException("Invalid chunk length: $plainLen")
             }
+            if (plainLen > 0 && plainLen.toLong() > maxPlainBytes - totalPlainBytes) {
+                throw SecurityException("Decrypted stream exceeds maximum allowed size ($maxPlainBytes bytes)")
+            }
 
             val encryptedLen = plainLen + GCM_TAG_LENGTH_BYTES
             dataIn.readFully(encryptedBuf, 0, encryptedLen)
@@ -184,6 +188,9 @@ class SessionCrypto {
             val decodedLen = cipher.doFinal(encryptedBuf, 0, encryptedLen, plainBuf, 0)
 
             if (plainLen == 0) break // Verified EOF tag
+            if (decodedLen.toLong() > maxPlainBytes - totalPlainBytes) {
+                throw SecurityException("Decrypted stream exceeds maximum allowed size ($maxPlainBytes bytes)")
+            }
 
             output.write(plainBuf, 0, decodedLen)
             totalPlainBytes += decodedLen

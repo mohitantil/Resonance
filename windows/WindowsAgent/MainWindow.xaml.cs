@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.ObjectModel;
 using System.Diagnostics;
 using System.IO;
@@ -156,16 +156,16 @@ public partial class MainWindow : Window
     {
         ClipboardView.Visibility = Visibility.Visible;
         TransfersView.Visibility = Visibility.Collapsed;
-        TabClipboardBtn.Background = new SolidColorBrush(Color.FromRgb(0x45, 0x47, 0x5A));
-        TabTransfersBtn.Background = new SolidColorBrush(Color.FromRgb(0x31, 0x32, 0x44));
+        TabClipboardBtn.Background = CreateFrozenBrush(0x45, 0x47, 0x5A);
+        TabTransfersBtn.Background = CreateFrozenBrush(0x31, 0x32, 0x44);
     }
 
     private void OnTabTransfersClicked(object sender, RoutedEventArgs e)
     {
         ClipboardView.Visibility = Visibility.Collapsed;
         TransfersView.Visibility = Visibility.Visible;
-        TabClipboardBtn.Background = new SolidColorBrush(Color.FromRgb(0x31, 0x32, 0x44));
-        TabTransfersBtn.Background = new SolidColorBrush(Color.FromRgb(0x45, 0x47, 0x5A));
+        TabClipboardBtn.Background = CreateFrozenBrush(0x31, 0x32, 0x44);
+        TabTransfersBtn.Background = CreateFrozenBrush(0x45, 0x47, 0x5A);
         RefreshTransfers();
     }
 
@@ -437,6 +437,28 @@ public partial class MainWindow : Window
         {
             DirectIpCancel_Click(sender, e);
         }
+    }
+
+    private void SettingsBtn_Click(object sender, RoutedEventArgs e)
+    {
+        DeviceNameInput.Text = App.StorageSettings?.DisplayName ?? Environment.MachineName;
+        SettingsDownloadPath.Text = App.StorageSettings?.DownloadFolder ?? "";
+        SettingsOverlay.Visibility = Visibility.Visible;
+        DeviceNameInput.Focus();
+        DeviceNameInput.SelectAll();
+    }
+
+    private void SettingsSave_Click(object sender, RoutedEventArgs e)
+    {
+        var name = DeviceNameInput.Text.Trim();
+        if (!string.IsNullOrEmpty(name) && App.StorageSettings != null)
+            App.StorageSettings.DisplayName = name;
+        SettingsOverlay.Visibility = Visibility.Collapsed;
+    }
+
+    private void SettingsCancel_Click(object sender, RoutedEventArgs e)
+    {
+        SettingsOverlay.Visibility = Visibility.Collapsed;
     }
 }
 

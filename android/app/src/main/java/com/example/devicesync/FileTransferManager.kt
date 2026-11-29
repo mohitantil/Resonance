@@ -73,10 +73,38 @@ object FileTransferManager {
     private val _progressFlow = MutableStateFlow<Map<String, TransferProgress>>(emptyMap())
     val progressFlow: StateFlow<Map<String, TransferProgress>> = _progressFlow.asStateFlow()
 
+    data class PreFlightFileMeta(
+        val name: String,
+        val sizeBytes: Long
+    )
+
+    sealed class PreFlightDecision {
+        data class Ready(val totalBytes: Long, val isHotspotMode: Boolean) : PreFlightDecision()
+        data class WarnSwitchToHotspot(val totalBytes: Long) : PreFlightDecision()
+        data class RejectedExceedsMax(val fileName: String, val sizeBytes: Long) : PreFlightDecision()
+    }
+
     sealed class PreFlightResult {
         data class Ready(val uris: List<Uri>, val totalBytes: Long, val isHotspotMode: Boolean) : PreFlightResult()
         data class WarnSwitchToHotspot(val uris: List<Uri>, val totalBytes: Long) : PreFlightResult()
         data class RejectedExceedsMax(val fileName: String, val sizeBytes: Long) : PreFlightResult()
+    }
+
+    internal fun evaluatePreFlightSizes(
+        files: List<PreFlightFileMeta>,
+        isHotspotMode: Boolean
+    ): PreFlightDecision {
+        var totalBytes = 0L
+        for (file in files) {
+            if (file.sizeBytes > MAX_TRANSFER_BYTES) {
+                return PreFlightDecision.RejectedExceedsMax(file.name, file.sizeBytes)
+            }
+            totalBytes += file.sizeBytes.coerceAtLeast(0L)
+        }
+        if (!isHotspotMode && totalBytes > WIFI_SAFE_ENCRYPTED_THRESHOLD) {
+            return PreFlightDecision.WarnSwitchToHotspot(totalBytes)
+        }
+        return PreFlightDecision.Ready(totalBytes, isHotspotMode)
     }
 
     suspend fun evaluatePreFlight(
@@ -84,18 +112,25 @@ object FileTransferManager {
         uris: List<Uri>,
         isHotspotMode: Boolean = SyncForegroundService.areAllClientsOnHotspot()
     ): PreFlightResult = withContext(Dispatchers.IO) {
-        var totalBytes = 0L
-        for (uri in uris) {
+        val metas = uris.map { uri ->
             val (name, size, _) = extractMetadata(context, uri)
-            if (size > MAX_TRANSFER_BYTES) {
-                return@withContext PreFlightResult.RejectedExceedsMax(name, size)
-            }
-            totalBytes += size
+            PreFlightFileMeta(name = name, sizeBytes = size)
         }
-        if (!isHotspotMode && totalBytes > WIFI_SAFE_ENCRYPTED_THRESHOLD) {
-            return@withContext PreFlightResult.WarnSwitchToHotspot(uris, totalBytes)
+        when (val decision = evaluatePreFlightSizes(metas, isHotspotMode)) {
+            is PreFlightDecision.RejectedExceedsMax -> PreFlightResult.RejectedExceedsMax(
+                fileName = decision.fileName,
+                sizeBytes = decision.sizeBytes
+            )
+            is PreFlightDecision.WarnSwitchToHotspot -> PreFlightResult.WarnSwitchToHotspot(
+                uris = uris,
+                totalBytes = decision.totalBytes
+            )
+            is PreFlightDecision.Ready -> PreFlightResult.Ready(
+                uris = uris,
+                totalBytes = decision.totalBytes,
+                isHotspotMode = decision.isHotspotMode
+            )
         }
-        PreFlightResult.Ready(uris, totalBytes, isHotspotMode)
     }
 
     /**

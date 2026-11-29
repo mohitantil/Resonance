@@ -1,0 +1,4 @@
+E2EHarness/bin/
+E2EHarness/obj/
+reports/
+!run_e2e.ps1

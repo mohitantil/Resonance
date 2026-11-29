@@ -20,6 +20,11 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.Dispatchers
+import java.net.DatagramPacket
+import java.net.DatagramSocket
+import java.net.InetAddress
 import java.util.UUID
 
 /**
@@ -69,6 +74,17 @@ class SyncViewModel(application: Application) : AndroidViewModel(application) {
 
     /** User-friendly storage location description */
     var storagePathDescription by mutableStateOf(StoragePreferences.getStoragePathDescription(application))
+        private set
+
+    /** Device display name shown to Windows (persisted) */
+    var deviceName by mutableStateOf(StoragePreferences.getDeviceName(application))
+        private set
+
+    /** Discovered LAN devices: list of (ip, deviceName) pairs */
+    var discoveredDevices by mutableStateOf<List<Pair<String, String>>>(emptyList())
+        private set
+
+    var isScanning by mutableStateOf(false)
         private set
 
     /** Active tab index: 0 = Clipboard, 1 = File Transfers */
@@ -202,6 +218,52 @@ class SyncViewModel(application: Application) : AndroidViewModel(application) {
             trustedDeviceDao.deleteById(deviceId)
             SyncForegroundService.revokeAndDisconnectDevice(deviceId)
             showStatus("Revoked device access ✓")
+        }
+    }
+
+    // ── Device Name ─────────────────────────────────────────────────────
+
+    fun updateDeviceName(name: String) {
+        if (name.isBlank()) return
+        StoragePreferences.setDeviceName(getApplication(), name)
+        deviceName = name.trim()
+    }
+
+    // ── LAN Device Discovery ─────────────────────────────────────────────
+
+    /** UDP broadcast on port 7777, collect devicesync_pong replies for 1.5 s */
+    fun scanForDevices() {
+        if (isScanning) return
+        isScanning = true
+        discoveredDevices = emptyList()
+        viewModelScope.launch {
+            val found = mutableListOf<Pair<String, String>>()
+            withContext(Dispatchers.IO) {
+                try {
+                    val socket = DatagramSocket().apply { broadcast = true; soTimeout = 1500 }
+                    val ping = "{\"type\":\"devicesync_ping\"}".toByteArray(Charsets.UTF_8)
+                    // broadcast to 255.255.255.255
+                    socket.send(DatagramPacket(ping, ping.size, InetAddress.getByName("255.255.255.255"), 7777))
+                    val buf = ByteArray(1024)
+                    val deadline = System.currentTimeMillis() + 1500L
+                    while (System.currentTimeMillis() < deadline) {
+                        try {
+                            val pkt = DatagramPacket(buf, buf.size)
+                            socket.receive(pkt)
+                            val msg = String(pkt.data, 0, pkt.length, Charsets.UTF_8)
+                            if (msg.contains("devicesync_pong")) {
+                                val ip = pkt.address.hostAddress ?: continue
+                                // parse device name from JSON
+                                val name = Regex("\"device\"\\s*:\\s*\"([^\"]+)\"").find(msg)?.groupValues?.getOrNull(1) ?: ip
+                                if (found.none { it.first == ip }) found.add(Pair(ip, name))
+                            }
+                        } catch (_: Exception) { break }
+                    }
+                    socket.close()
+                } catch (_: Exception) {}
+            }
+            discoveredDevices = found
+            isScanning = false
         }
     }
 

@@ -1,4 +1,4 @@
-<Window x:Class="WindowsAgent.MainWindow"
+﻿<Window x:Class="WindowsAgent.MainWindow"
         xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         Title="DeviceSync Local Sync Agent" Icon="app.ico" Height="680" Width="480"
@@ -101,15 +101,20 @@
         </Grid.RowDefinitions>
 
         <!-- Header -->
-        <StackPanel Grid.Row="0" Orientation="Horizontal" Margin="0,0,0,12">
-            <Border Width="32" Height="32" Margin="0,0,10,0" VerticalAlignment="Center">
-                <Image Source="app_logo.png" Stretch="Uniform"/>
-            </Border>
-            <StackPanel>
-                <TextBlock Text="DeviceSync" FontSize="20" FontWeight="Bold" Foreground="#CDD6F4"/>
-                <TextBlock Text="Windows ↔ Android Seamless Sync" FontSize="11" Foreground="#6C7086"/>
+        <Grid Grid.Row="0" Margin="0,0,0,12">
+            <StackPanel Orientation="Horizontal">
+                <Border Width="32" Height="32" Margin="0,0,10,0" VerticalAlignment="Center">
+                    <Image Source="app_logo.png" Stretch="Uniform"/>
+                </Border>
+                <StackPanel>
+                    <TextBlock Text="DeviceSync" FontSize="20" FontWeight="Bold" Foreground="#CDD6F4"/>
+                    <TextBlock Text="Windows ↔ Android Seamless Sync" FontSize="11" Foreground="#6C7086"/>
+                </StackPanel>
             </StackPanel>
-        </StackPanel>
+            <Button x:Name="SettingsBtn" Content="&#x2699;" HorizontalAlignment="Right" VerticalAlignment="Center"
+                    Background="Transparent" Foreground="#A6ADC8" FontSize="18" BorderThickness="0"
+                    Cursor="Hand" Click="SettingsBtn_Click" ToolTip="App Settings"/>
+        </Grid>
 
         <!-- Connection Status -->
         <Border Grid.Row="1" Background="#313244" CornerRadius="8" Padding="12" Margin="0,0,0,10">
@@ -402,6 +407,31 @@
                                 Margin="0,0,8,0" Cursor="Hand"/>
                         <Button x:Name="DirectIpConnectButton" Content="Connect" Click="DirectIpConnect_Click" Width="80" Height="30"
                                 Background="#89B4FA" Foreground="#11111B" FontWeight="SemiBold" BorderThickness="0"
+                                Cursor="Hand"/>
+                    </StackPanel>
+                </StackPanel>
+            </Border>
+        </Border>
+        <!-- Settings Dialog Overlay -->
+        <Border x:Name="SettingsOverlay" Grid.Row="0" Grid.RowSpan="6" Background="#CC11111B"
+                CornerRadius="12" Visibility="Collapsed" Panel.ZIndex="101">
+            <Border Width="340" Background="#1E1E2E" CornerRadius="12" Padding="20"
+                    BorderBrush="#313244" BorderThickness="1" HorizontalAlignment="Center" VerticalAlignment="Center">
+                <StackPanel>
+                    <TextBlock Text="&#x2699; Settings" FontSize="15" FontWeight="Bold" Foreground="#CDD6F4" Margin="0,0,0,12"/>
+                    <TextBlock Text="Device Display Name" FontSize="11" Foreground="#A6ADC8" Margin="0,0,0,4"/>
+                    <TextBox x:Name="DeviceNameInput" Background="#181825" Foreground="#CDD6F4"
+                             BorderBrush="#45475A" BorderThickness="1" Padding="8,6" FontSize="13" Margin="0,0,0,14"
+                             MaxLength="64"/>
+                    <TextBlock Text="Download Folder" FontSize="11" Foreground="#A6ADC8" Margin="0,0,0,4"/>
+                    <TextBlock x:Name="SettingsDownloadPath" FontSize="11" Foreground="#6C7086"
+                               TextWrapping="Wrap" Margin="0,0,0,16"/>
+                    <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
+                        <Button Content="Cancel" Click="SettingsCancel_Click" Width="80" Height="30"
+                                Background="Transparent" Foreground="#A6ADC8" BorderBrush="#45475A" BorderThickness="1"
+                                Margin="0,0,8,0" Cursor="Hand"/>
+                        <Button Content="Save" Click="SettingsSave_Click" Width="80" Height="30"
+                                Background="#CBA6F7" Foreground="#11111B" FontWeight="SemiBold" BorderThickness="0"
                                 Cursor="Hand"/>
                     </StackPanel>
                 </StackPanel>

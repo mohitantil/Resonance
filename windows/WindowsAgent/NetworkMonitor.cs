@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 
 
 
@@ -234,6 +234,8 @@ namespace WindowsAgent
 
 
 
+            // shortcut: UDP ping responder — Android discovery of this Windows PC
+            _ = RunUdpPingResponderAsync();
         }
 
 
@@ -1416,10 +1418,61 @@ namespace WindowsAgent
 
 
 
+            // shortcut: symmetric UDP responder so Android can discover this Windows PC
+        // Android sends "devicesync_ping" broadcast → we reply with "devicesync_pong" JSON
+        private static CancellationTokenSource? _udpResponderCts;
+
+        private static async Task RunUdpPingResponderAsync()
+        {
+            _udpResponderCts?.Cancel();
+            var cts = new CancellationTokenSource();
+            _udpResponderCts = cts;
+            try
+            {
+                using var udp = new UdpClient();
+                udp.EnableBroadcast = true;
+                udp.Client.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.ReuseAddress, true);
+                udp.Client.Bind(new IPEndPoint(IPAddress.Any, SignalingPort));
+                Debug.WriteLine("NetworkMonitor: UDP ping responder listening on port " + SignalingPort);
+                while (!cts.Token.IsCancellationRequested)
+                {
+                    UdpReceiveResult result;
+                    try { result = await udp.ReceiveAsync(cts.Token).ConfigureAwait(false); }
+                    catch { break; }
+                    var msg = System.Text.Encoding.UTF8.GetString(result.Buffer);
+                    if (msg.Contains("devicesync_ping", StringComparison.Ordinal) || msg.Contains("discover", StringComparison.Ordinal))
+                    {
+                        var remoteIp = result.RemoteEndPoint.Address;
+                        if (IPAddress.IsLoopback(remoteIp) || IsLocalMachineAddress(remoteIp)) continue;
+                        var name = App.StorageSettings?.DisplayName ?? Environment.MachineName;
+                        var pong = System.Text.Json.JsonSerializer.Serialize(new { type = "devicesync_pong", device = name, port = SignalingPort });
+                        var pongBytes = System.Text.Encoding.UTF8.GetBytes(pong);
+                        try { await udp.SendAsync(pongBytes, pongBytes.Length, result.RemoteEndPoint).ConfigureAwait(false); }
+                        catch { }
+                    }
+                }
+            }
+            catch (Exception ex) { Debug.WriteLine("UDP responder error: " + ex.Message); }
+        }
+
+        private static bool IsLocalMachineAddress(IPAddress addr)
+        {
+            foreach (var iface in NetworkInterface.GetAllNetworkInterfaces())
+            {
+                if (iface.OperationalStatus != OperationalStatus.Up) continue;
+                foreach (var ua in iface.GetIPProperties().UnicastAddresses)
+                {
+                    if (ua.Address.Equals(addr)) return true;
+                }
+            }
+            return false;
+        }
     }
 
 
 
+
+
 }
 
 

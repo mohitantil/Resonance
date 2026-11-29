@@ -1,4 +1,4 @@
-package com.example.devicesync
+﻿package com.example.devicesync
 
 
 
@@ -230,49 +230,21 @@ class SyncForegroundService : Service() {
 
 
         fun isHotspotIp(remoteIp: String?): Boolean {
-
             if (remoteIp.isNullOrBlank()) return false
-
-            if (remoteIp.startsWith("192.168.43.") ||
-
-                remoteIp.startsWith("192.168.137.") ||
-
-                remoteIp.startsWith("172.20.10.")
-
-            ) return true
-
-
-
-            return try {
-
-                val interfaces = NetworkInterface.getNetworkInterfaces()?.toList().orEmpty()
-
-                interfaces.any { iface ->
-
-                    val name = iface.name.lowercase()
-
-                    val isTetherIface = name.startsWith("ap") || name.startsWith("wlan1") ||
-
-                        name.startsWith("rndis") || name.startsWith("swlan") || name.startsWith("ncm")
-
-                    isTetherIface && iface.interfaceAddresses.any { addr ->
-
-                        val host = addr.address.hostAddress ?: ""
-
-                        val prefix = host.substringBeforeLast('.', "")
-
-                        prefix.isNotEmpty() && remoteIp.startsWith("$prefix.")
-
-                    }
-
+            val interfaces = try {
+                NetworkInterface.getNetworkInterfaces()?.toList().orEmpty().map { iface ->
+                    NetworkIfaceInfo(
+                        name = iface.name,
+                        isUp = iface.isUp,
+                        ipv4Addresses = iface.interfaceAddresses.mapNotNull { addr ->
+                            (addr.address as? java.net.Inet4Address)?.hostAddress
+                        }
+                    )
                 }
-
             } catch (_: Exception) {
-
-                false
-
+                emptyList()
             }
-
+            return isHotspotIp(remoteIp, interfaces)
         }
 
 
@@ -615,7 +587,7 @@ class SyncForegroundService : Service() {
 
                                 "type" to "devicesync_pong",
 
-                                "device" to (Build.MODEL ?: "Android"),
+                                "device" to StoragePreferences.getDeviceName(this@SyncForegroundService),
 
                                 "port" to PORT,
 
@@ -675,7 +647,7 @@ class SyncForegroundService : Service() {
 
                                         "status" to "ok",
 
-                                        "device" to (Build.MODEL ?: "android"),
+                                        "device" to StoragePreferences.getDeviceName(this@SyncForegroundService),
 
                                         "protocol" to "2.0",
 
@@ -991,233 +963,134 @@ class SyncForegroundService : Service() {
 
 
 
+                            val sizeValidation = validateUploadFileSize(call.request.header("X-File-Size"))
+                            if (sizeValidation is UploadSizeValidation.Invalid) {
+                                call.respondText(
+                                    gson.toJson(mapOf("error" to sizeValidation.errorMessage)),
+                                    ContentType.Application.Json,
+                                    HttpStatusCode.fromValue(sizeValidation.statusCode)
+                                )
+                                return@post
+                            }
+                            val fileSize = (sizeValidation as UploadSizeValidation.Valid).fileSize
+
+                            val encValidation = validateUploadEncryptionMode(
+                                isHotspot = clientSession.isHotspot,
+                                rawMode = call.request.header("X-Encryption-Mode")
+                            )
+                            if (encValidation is UploadEncryptionValidation.Invalid) {
+                                call.respondText(
+                                    gson.toJson(mapOf("error" to encValidation.errorMessage)),
+                                    ContentType.Application.Json,
+                                    HttpStatusCode.fromValue(encValidation.statusCode)
+                                )
+                                return@post
+                            }
+                            val useChunkedAesGcm = (encValidation as UploadEncryptionValidation.Valid).useChunkedAesGcm
+
                             val rawFileName = call.request.header("X-File-Name") ?: "file_${System.currentTimeMillis()}"
-
                             val decodedFileName = java.net.URLDecoder.decode(rawFileName, "UTF-8")
-
                             val fileName = java.io.File(decodedFileName).name.replace(Regex("[\\\\/:*?\"<>|]"), "_")
-
                             val mimeType = call.request.header("Content-Type") ?: "application/octet-stream"
 
-                            val fileSize = call.request.header("X-File-Size")?.toLongOrNull() ?: -1L
-
-                            val encryptionMode = call.request.header("X-Encryption-Mode") ?: "NONE"
-
-
-
-                            if (fileSize > FileTransferManager.MAX_TRANSFER_BYTES) {
-
-                                call.respondText("""{"error":"file exceeds 5GB limit"}""", ContentType.Application.Json, HttpStatusCode.PayloadTooLarge)
-
-                                return@post
-
-                            }
-
-
-
-                            if (!clientSession.isHotspot && encryptionMode != "CHUNKED_AES_GCM") {
-
-                                call.respondText("""{"error":"encryption required on shared Wi-Fi"}""", ContentType.Application.Json, HttpStatusCode.Forbidden)
-
-                                return@post
-
-                            }
-
-
-
                             val destination = StoragePreferences.openDestinationStream(
-
                                 applicationContext, fileName, mimeType
-
                             )
-
                             if (destination == null) {
-
                                 call.respondText("""{"error":"cannot create destination file"}""", ContentType.Application.Json, HttpStatusCode.InternalServerError)
-
                                 return@post
-
                             }
-
-
 
                             val clientTransferId = call.request.header("X-Transfer-Id")?.takeIf { it.isNotBlank() }
                             val transferId = clientTransferId ?: UUID.randomUUID().toString()
 
                             transferRepo.addTransfer(
-
                                 fileName = fileName,
-
-                                fileSize = fileSize.coerceAtLeast(0L),
-
+                                fileSize = fileSize,
                                 mimeType = mimeType,
-
                                 direction = "received",
-
                                 status = "in_progress",
-
                                 localUriOrPath = destination.uri.toString(),
-
                                 transferId = transferId
-
                             )
-
-                            FileTransferManager.updateProgress(transferId, fileName, 0L, fileSize.coerceAtLeast(1L), "in_progress")
-
+                            FileTransferManager.updateProgress(transferId, fileName, 0L, fileSize, "in_progress")
                             updateNotification("Receiving: $fileName...")
 
-
-
                             var lastNotifiedPct = -1
-
                             var lastNotifiedTimeMs = 0L
-
-
+                            val maxAllowedBytes = minOf(fileSize, FileTransferManager.MAX_TRANSFER_BYTES)
 
                             try {
-
                                 val totalRead = withContext(Dispatchers.IO) {
-
                                     destination.outputStream.use { outStream ->
-
-                                        if (encryptionMode == "CHUNKED_AES_GCM") {
-
-                                            call.receiveChannel().toInputStream().use { netIn ->
-
-                                                clientSession.crypto.decryptStreamChunked(netIn, outStream) { plainBytes ->
-
-                                                    FileTransferManager.updateProgress(transferId, fileName, plainBytes, fileSize, "in_progress")
-
-                                                    if (fileSize > 0L) {
-
-                                                        val pct = ((plainBytes * 100L) / fileSize).toInt()
-
-                                                        val now = System.currentTimeMillis()
-
-                                                        if (pct != lastNotifiedPct && (now - lastNotifiedTimeMs >= 500L || pct == 100)) {
-
-                                                            lastNotifiedPct = pct
-
-                                                            lastNotifiedTimeMs = now
-
-                                                            updateNotification("Receiving $fileName: $pct%")
-
-                                                        }
-
-                                                    }
-
+                                        call.receiveChannel().toInputStream().use { netIn ->
+                                            val onProgress: (Long) -> Unit = { bytesTransferred ->
+                                                FileTransferManager.updateProgress(transferId, fileName, bytesTransferred, fileSize, "in_progress")
+                                                val pct = ((bytesTransferred * 100L) / fileSize).toInt().coerceIn(0, 100)
+                                                val now = System.currentTimeMillis()
+                                                if (pct != lastNotifiedPct && (now - lastNotifiedTimeMs >= 500L || pct == 100)) {
+                                                    lastNotifiedPct = pct
+                                                    lastNotifiedTimeMs = now
+                                                    updateNotification("Receiving $fileName: $pct%")
                                                 }
-
                                             }
-
-                                        } else {
-
-                                            call.receiveChannel().toInputStream().use { netIn ->
-
-                                                val buffer = ByteArray(64 * 1024)
-
-                                                var acc = 0L
-
-                                                while (true) {
-
-                                                    val read = netIn.read(buffer)
-
-                                                    if (read <= 0) break
-
-                                                    outStream.write(buffer, 0, read)
-
-                                                    acc += read
-
-                                                    FileTransferManager.updateProgress(transferId, fileName, acc, fileSize, "in_progress")
-
-                                                    if (fileSize > 0L) {
-
-                                                        val pct = ((acc * 100L) / fileSize).toInt()
-
-                                                        val now = System.currentTimeMillis()
-
-                                                        if (pct != lastNotifiedPct && (now - lastNotifiedTimeMs >= 500L || pct == 100)) {
-
-                                                            lastNotifiedPct = pct
-
-                                                            lastNotifiedTimeMs = now
-
-                                                            updateNotification("Receiving $fileName: $pct%")
-
-                                                        }
-
-                                                    }
-
-                                                }
-
-                                                outStream.flush()
-
-                                                acc
-
+                                            if (useChunkedAesGcm) {
+                                                clientSession.crypto.decryptStreamChunked(
+                                                    input = netIn,
+                                                    output = outStream,
+                                                    maxPlainBytes = maxAllowedBytes,
+                                                    onBytesProcessed = onProgress
+                                                )
+                                            } else {
+                                                copyStreamBounded(
+                                                    input = netIn,
+                                                    output = outStream,
+                                                    expectedSize = fileSize,
+                                                    maxTransferBytes = FileTransferManager.MAX_TRANSFER_BYTES,
+                                                    onBytesCopied = onProgress
+                                                )
                                             }
-
                                         }
-
                                     }
-
                                 }
 
-
-
-                                if (fileSize > 0L && totalRead != fileSize) {
-
-                                    throw IllegalStateException("Incomplete upload: expected $fileSize bytes, got $totalRead")
-
+                                if (totalRead != fileSize) {
+                                    throw UploadBoundsException(
+                                        statusCode = HttpStatusCode.BadRequest.value,
+                                        message = "Incomplete upload: expected $fileSize bytes, got $totalRead"
+                                    )
                                 }
-
-
 
                                 StoragePreferences.finalizeDestination(applicationContext, destination)
-
                                 FileTransferManager.updateProgress(transferId, fileName, totalRead, totalRead, "completed")
-
                                 transferRepo.updateTransferStatus(transferId, "completed", destination.uri.toString())
 
-
-
                                 updateNotification("Received: $fileName ✓")
-
                                 showFileReceivedNotification(fileName, destination.uri, mimeType)
 
-
-
                                 call.respondText(
-
                                     gson.toJson(mapOf("status" to "received", "fileName" to fileName, "bytes" to totalRead)),
-
                                     ContentType.Application.Json
-
                                 )
-
                             } catch (e: Exception) {
-
                                 Log.e(TAG, "Error handling file upload", e)
-
                                 StoragePreferences.deleteDestination(applicationContext, destination)
-
                                 FileTransferManager.updateProgress(transferId, fileName, 0L, fileSize, "failed")
-
                                 transferRepo.updateTransferStatus(transferId, "failed", null)
-
                                 updateNotification("Receive failed: $fileName")
-
-                                call.respondText(
-
-                                    gson.toJson(mapOf("error" to "upload failed: ${e.message}")),
-
-                                    ContentType.Application.Json,
-
-                                    HttpStatusCode.InternalServerError
-
-                                )
-
+                                val status = when (e) {
+                                    is UploadBoundsException -> HttpStatusCode.fromValue(e.statusCode)
+                                    is SecurityException, is javax.crypto.AEADBadTagException, is java.io.EOFException -> HttpStatusCode.BadRequest
+                                    else -> HttpStatusCode.InternalServerError
+                                }
+                                try {
+                                    call.respondText(
+                                        gson.toJson(mapOf("error" to "upload failed: ${e.message}")),
+                                        ContentType.Application.Json,
+                                        status
+                                    )
+                                } catch (_: Exception) { }
                             }
-
                         }
 
 

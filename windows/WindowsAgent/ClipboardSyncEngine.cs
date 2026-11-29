@@ -462,7 +462,7 @@ namespace WindowsAgent
 
                     deviceId = App.StorageSettings.DeviceId,
 
-                    deviceName = Environment.MachineName
+                    deviceName = App.StorageSettings?.DisplayName ?? Environment.MachineName
 
                 };
 
