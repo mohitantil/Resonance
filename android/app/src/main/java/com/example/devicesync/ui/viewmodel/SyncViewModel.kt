@@ -10,6 +10,7 @@ import androidx.compose.runtime.setValue
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.devicesync.ClipboardPayload
+import com.example.devicesync.DiscoveredDevice
 import com.example.devicesync.FileTransferManager
 import com.example.devicesync.FormatUtils
 import com.example.devicesync.SyncForegroundService
@@ -69,6 +70,19 @@ class SyncViewModel(application: Application) : AndroidViewModel(application) {
 
     /** User-friendly storage location description */
     var storagePathDescription by mutableStateOf(StoragePreferences.getStoragePathDescription(application))
+        private set
+
+    /** Device display name shown to Windows (persisted) */
+    var deviceName by mutableStateOf(StoragePreferences.getDeviceName(application))
+        private set
+
+    /** Discovered LAN/hotspot peers */
+    var discoveredDevices by mutableStateOf<List<DiscoveredDevice>>(emptyList())
+        private set
+
+    val connectedPeerLabel: StateFlow<String?> = SyncForegroundService.connectedPeerLabel
+
+    var isScanning by mutableStateOf(false)
         private set
 
     /** Active tab index: 0 = Clipboard, 1 = File Transfers */
@@ -205,6 +219,43 @@ class SyncViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    // ── Device Name ─────────────────────────────────────────────────────
+
+    fun updateDeviceName(name: String) {
+        if (name.isBlank()) return
+        StoragePreferences.setDeviceName(getApplication(), name)
+        deviceName = name.trim()
+    }
+
+    // ── LAN / Hotspot Peer Discovery & Manual Connection ────────────────
+
+    fun scanForDevices() {
+        if (isScanning) return
+        isScanning = true
+        discoveredDevices = emptyList()
+        viewModelScope.launch {
+            val found = SyncForegroundService.discoverPeers()
+            discoveredDevices = found
+            isScanning = false
+        }
+    }
+
+    fun connectToDiscoveredDevice(device: DiscoveredDevice, onResult: (Boolean) -> Unit = {}) {
+        viewModelScope.launch {
+            showStatus("Connecting to ${device.name}...")
+            val ok = SyncForegroundService.connectToPeer(device.ip)
+            showStatus(if (ok) "Connected to ${device.name} ✓" else "Could not connect to ${device.name}")
+            onResult(ok)
+        }
+    }
+
+    fun disconnectPeer() {
+        viewModelScope.launch {
+            SyncForegroundService.manualDisconnect()
+            showStatus("Disconnected")
+        }
+    }
+
     // ── Storage Preferences ─────────────────────────────────────────────
 
     fun updateCustomStorageUri(treeUri: Uri?) {
@@ -232,10 +283,14 @@ class SyncViewModel(application: Application) : AndroidViewModel(application) {
         )
 
         if (inserted) {
+            SyncForegroundService.markLocalClipboardWrite(text)
+            val ctx = getApplication<Application>()
             val payload = ClipboardPayload(
                 clipboardId = newId,
                 source = "android",
-                content = text
+                content = text,
+                senderDeviceId = StoragePreferences.getOrCreateDeviceId(ctx),
+                senderName = StoragePreferences.getDeviceName(ctx)
             )
             SyncForegroundService.sendEncryptedToAllClients(gson.toJson(payload))
         }

@@ -20,6 +20,23 @@ namespace WindowsAgent
         private string _downloadFolder;
         private string _deviceId;
         private string? _lastConnectedIp;
+        private string _displayName = "";
+        private static readonly string DisplayNameFilePath = Path.Combine(
+            AppDomain.CurrentDomain.BaseDirectory, "display_name.txt");
+
+        public string DisplayName
+        {
+            get => string.IsNullOrWhiteSpace(_displayName) ? Environment.MachineName : _displayName;
+            set
+            {
+                var v = (value ?? "").Trim();
+                if (_displayName != v)
+                {
+                    _displayName = v;
+                    try { File.WriteAllText(DisplayNameFilePath, v); } catch { }
+                }
+            }
+        }
 
         public string DeviceId => _deviceId;
         public string? LastConnectedIp
@@ -98,6 +115,12 @@ namespace WindowsAgent
                 {
                     // Save the newly generated one
                     File.WriteAllText(DeviceIdFilePath, _deviceId);
+                }
+
+                if (File.Exists(DisplayNameFilePath))
+                {
+                    var dn = File.ReadAllText(DisplayNameFilePath).Trim();
+                    if (!string.IsNullOrWhiteSpace(dn)) _displayName = dn;
                 }
 
                 if (File.Exists(LastIpFilePath))

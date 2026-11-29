@@ -5,9 +5,12 @@ import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.os.Build
+import android.os.Environment
 import android.provider.MediaStore
 import android.util.Log
 import androidx.documentfile.provider.DocumentFile
+import java.io.File
+import java.io.FileOutputStream
 import java.io.OutputStream
 
 /**
@@ -23,6 +26,40 @@ object StoragePreferences {
     private const val PREFS_NAME = "devicesync_storage"
     private const val KEY_CUSTOM_URI = "custom_storage_tree_uri"
     private const val KEY_USE_CUSTOM = "use_custom_storage"
+    private const val KEY_DEVICE_NAME = "device_display_name"
+    private const val KEY_DEVICE_ID = "persistent_device_id"
+    private const val KEY_LAST_PEER_IP = "last_connected_peer_ip"
+
+    fun getOrCreateDeviceId(context: Context): String {
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val existing = prefs.getString(KEY_DEVICE_ID, null)
+        if (!existing.isNullOrBlank()) return existing
+        val created = java.util.UUID.randomUUID().toString()
+        prefs.edit().putString(KEY_DEVICE_ID, created).apply()
+        return created
+    }
+
+    fun getLastPeerIp(context: Context): String? {
+        return context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getString(KEY_LAST_PEER_IP, null)?.takeIf { it.isNotBlank() }
+    }
+
+    fun setLastPeerIp(context: Context, ip: String?) {
+        val editor = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
+        if (ip.isNullOrBlank()) editor.remove(KEY_LAST_PEER_IP) else editor.putString(KEY_LAST_PEER_IP, ip.trim())
+        editor.apply()
+    }
+
+    fun getDeviceName(context: Context): String {
+        val saved = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getString(KEY_DEVICE_NAME, null)
+        return if (!saved.isNullOrBlank()) saved else android.os.Build.MODEL
+    }
+
+    fun setDeviceName(context: Context, name: String) {
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit().putString(KEY_DEVICE_NAME, name.trim().take(64)).apply()
+    }
 
     data class TargetDestination(
         val uri: Uri,
@@ -117,8 +154,51 @@ object StoragePreferences {
         return createMediaStoreDestination(context, fileName, mimeType)
     }
 
+    internal enum class MediaCategory {
+        IMAGE,
+        VIDEO,
+        AUDIO,
+        DOWNLOAD
+    }
+
+    internal data class StorageTargetSpec(
+        val category: MediaCategory,
+        val relativePath: String,
+        val useMediaStoreDownloadsApi: Boolean
+    )
+
+    internal fun selectStorageTargetSpec(
+        mimeType: String,
+        sdkInt: Int = Build.VERSION.SDK_INT
+    ): StorageTargetSpec {
+        return when {
+            mimeType.startsWith("image/") -> StorageTargetSpec(
+                category = MediaCategory.IMAGE,
+                relativePath = "Pictures/SyncDevice",
+                useMediaStoreDownloadsApi = false
+            )
+            mimeType.startsWith("video/") -> StorageTargetSpec(
+                category = MediaCategory.VIDEO,
+                relativePath = "Movies/SyncDevice",
+                useMediaStoreDownloadsApi = false
+            )
+            mimeType.startsWith("audio/") -> StorageTargetSpec(
+                category = MediaCategory.AUDIO,
+                relativePath = "Music/SyncDevice",
+                useMediaStoreDownloadsApi = false
+            )
+            else -> StorageTargetSpec(
+                category = MediaCategory.DOWNLOAD,
+                relativePath = "Download/SyncDevice",
+                useMediaStoreDownloadsApi = sdkInt >= Build.VERSION_CODES.Q
+            )
+        }
+    }
+
     /**
      * Creates an entry in MediaStore and opens an output stream.
+     * On API 26-28 (pre-Scoped Storage), falls back from MediaStore.Downloads (API 29+)
+     * to MediaStore.Files and catches SecurityException to fall back to app-specific external files.
      */
     private fun createMediaStoreDestination(
         context: Context,
@@ -126,19 +206,18 @@ object StoragePreferences {
         mimeType: String
     ): TargetDestination? {
         val resolver = context.contentResolver
+        val spec = selectStorageTargetSpec(mimeType, Build.VERSION.SDK_INT)
 
-        val (collectionUri, relativePath) = when {
-            mimeType.startsWith("image/") -> {
-                Pair(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, "Pictures/SyncDevice")
-            }
-            mimeType.startsWith("video/") -> {
-                Pair(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, "Movies/SyncDevice")
-            }
-            mimeType.startsWith("audio/") -> {
-                Pair(MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, "Music/SyncDevice")
-            }
-            else -> {
-                Pair(MediaStore.Downloads.EXTERNAL_CONTENT_URI, "Download/SyncDevice")
+        val collectionUri = when (spec.category) {
+            MediaCategory.IMAGE -> MediaStore.Images.Media.EXTERNAL_CONTENT_URI
+            MediaCategory.VIDEO -> MediaStore.Video.Media.EXTERNAL_CONTENT_URI
+            MediaCategory.AUDIO -> MediaStore.Audio.Media.EXTERNAL_CONTENT_URI
+            MediaCategory.DOWNLOAD -> {
+                if (spec.useMediaStoreDownloadsApi && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    MediaStore.Downloads.EXTERNAL_CONTENT_URI
+                } else {
+                    MediaStore.Files.getContentUri("external")
+                }
             }
         }
 
@@ -146,19 +225,64 @@ object StoragePreferences {
             put(MediaStore.MediaColumns.DISPLAY_NAME, fileName)
             put(MediaStore.MediaColumns.MIME_TYPE, mimeType)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                put(MediaStore.MediaColumns.RELATIVE_PATH, relativePath)
+                put(MediaStore.MediaColumns.RELATIVE_PATH, spec.relativePath)
                 put(MediaStore.MediaColumns.IS_PENDING, 1)
             }
         }
 
-        val uri = resolver.insert(collectionUri, contentValues) ?: return null
-        val stream = resolver.openOutputStream(uri) ?: return null
+        return try {
+            val uri = resolver.insert(collectionUri, contentValues)
+            val stream = uri?.let { resolver.openOutputStream(it) }
+            if (uri != null && stream != null) {
+                TargetDestination(
+                    uri = uri,
+                    outputStream = stream,
+                    isMediaStore = true
+                )
+            } else if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+                createAppExternalFallbackDestination(context, fileName)
+            } else {
+                null
+            }
+        } catch (e: SecurityException) {
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+                Log.w(TAG, "MediaStore insert denied on API < 29, falling back to app external downloads", e)
+                createAppExternalFallbackDestination(context, fileName)
+            } else {
+                Log.e(TAG, "SecurityException creating MediaStore destination", e)
+                null
+            }
+        }
+    }
 
-        return TargetDestination(
-            uri = uri,
-            outputStream = stream,
-            isMediaStore = true
-        )
+    private fun createAppExternalFallbackDestination(
+        context: Context,
+        fileName: String
+    ): TargetDestination? {
+        return try {
+            val baseDir = context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS) ?: context.filesDir
+            val syncDir = File(baseDir, "SyncDevice").apply { mkdirs() }
+            val safeName = File(fileName).name.ifBlank { "file_${System.currentTimeMillis()}" }
+            var targetFile = File(syncDir, safeName)
+            if (targetFile.exists()) {
+                val dotIdx = safeName.lastIndexOf('.')
+                val stem = if (dotIdx > 0) safeName.substring(0, dotIdx) else safeName
+                val ext = if (dotIdx > 0) safeName.substring(dotIdx) else ""
+                var counter = 1
+                while (targetFile.exists()) {
+                    targetFile = File(syncDir, "${stem}_$counter$ext")
+                    counter++
+                }
+            }
+            TargetDestination(
+                uri = Uri.fromFile(targetFile),
+                outputStream = FileOutputStream(targetFile),
+                isMediaStore = false
+            )
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to create fallback destination", e)
+            null
+        }
     }
 
     /**
@@ -182,10 +306,16 @@ object StoragePreferences {
      */
     fun deleteDestination(context: Context, destination: TargetDestination) {
         try {
-            if (destination.isMediaStore) {
-                context.contentResolver.delete(destination.uri, null, null)
-            } else {
-                DocumentFile.fromSingleUri(context, destination.uri)?.delete()
+            when {
+                destination.isMediaStore -> {
+                    context.contentResolver.delete(destination.uri, null, null)
+                }
+                destination.uri.scheme == "file" -> {
+                    destination.uri.path?.let { File(it).delete() }
+                }
+                else -> {
+                    DocumentFile.fromSingleUri(context, destination.uri)?.delete()
+                }
             }
         } catch (e: Exception) {
             Log.w(TAG, "Failed to clean up partial destination ${destination.uri}", e)

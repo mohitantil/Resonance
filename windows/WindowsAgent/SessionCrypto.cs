@@ -198,7 +198,8 @@ namespace WindowsAgent
             Stream input,
             Stream output,
             Action<long>? onBytesProcessed = null,
-            CancellationToken ct = default)
+            CancellationToken ct = default,
+            long maxPlainBytes = long.MaxValue)
         {
             var key = _sharedSecret ?? throw new InvalidOperationException("Shared secret not established.");
 
@@ -219,6 +220,8 @@ namespace WindowsAgent
                 int plainLen = BinaryPrimitives.ReadInt32BigEndian(lenBytes);
                 if (plainLen < 0 || plainLen > StreamChunkSize)
                     throw new CryptographicException($"Invalid encrypted chunk length: {plainLen}");
+                if (plainLen > 0 && plainLen > maxPlainBytes - totalPlain)
+                    throw new CryptographicException($"Decrypted stream exceeds maximum allowed size ({maxPlainBytes} bytes)");
 
                 int totalChunkLen = plainLen + GcmTagLengthBytes;
                 await input.ReadExactlyAsync(encryptedBuf.AsMemory(0, totalChunkLen), ct);

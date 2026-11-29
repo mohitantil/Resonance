@@ -22,6 +22,8 @@ windows/output/
 windows/WindowsAgent/bin/
 windows/WindowsAgent/obj/
 windows/WindowsAgent/publish/
+windows/WindowsAgent.Verify/bin/
+windows/WindowsAgent.Verify/obj/
 *.user
 *.suo
 

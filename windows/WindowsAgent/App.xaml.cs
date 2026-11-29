@@ -22,6 +22,7 @@ public partial class App : Application
     public static ClipboardSyncEngine SyncEngine { get; } = new ClipboardSyncEngine(Database);
     public static FileDownloader FileDownloader { get; } = new FileDownloader(StorageSettings, Database);
     public static FileUploader FileUploader { get; } = new FileUploader(Database);
+    public static PeerServer PeerServer { get; } = new PeerServer(Database, StorageSettings, SyncEngine);
     public static NetworkMonitor Monitor { get; } = new NetworkMonitor(SyncEngine);
     public static TransferQueue TransferQueue { get; } = new TransferQueue();
 
@@ -60,7 +61,8 @@ public partial class App : Application
             });
         }, _ipcCancel.Token);
 
-        // Start network monitor & discovery
+        // Start symmetric peer server on TCP 7777 + background network monitor
+        PeerServer.Start();
         Monitor.Start();
 
         // Process any files or folders passed at startup (e.g. right-click SendTo)
@@ -76,6 +78,7 @@ public partial class App : Application
     {
         _ipcCancel.Cancel();
         Monitor.Stop();
+        PeerServer.Stop();
         _ = SyncEngine.DisconnectAsync();
         _instanceMutex?.ReleaseMutex();
         base.OnExit(e);
