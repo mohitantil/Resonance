@@ -43,6 +43,7 @@ fun SyncScreen(viewModel: SyncViewModel) {
     val transferItems by viewModel.transferItems.collectAsState()
     val connectionRequest by viewModel.pendingConnectionRequest.collectAsState()
     val trustedDevices by viewModel.trustedDevices.collectAsState()
+    val connectedPeerLabel by viewModel.connectedPeerLabel.collectAsState()
     val activeProgressMap by FileTransferManager.progressFlow.collectAsState()
     var showTrustedDevices by remember { mutableStateOf(false) }
     var showSettings by remember { mutableStateOf(false) }
@@ -82,7 +83,7 @@ fun SyncScreen(viewModel: SyncViewModel) {
                                 fontSize = 19.sp
                             )
                             Text(
-                                text = "Android ↔ Windows",
+                                text = "Multi-Device Seamless Sync",
                                 color = SyncColors.Overlay,
                                 fontSize = 11.sp
                             )
@@ -109,7 +110,11 @@ fun SyncScreen(viewModel: SyncViewModel) {
                 .padding(horizontal = 16.dp)
         ) {
             // ── Connection status card ──
-            ConnectionStatusCard(connectedClients = viewModel.connectedClientsCount)
+            ConnectionStatusCard(
+                connectedClients = viewModel.connectedClientsCount,
+                connectedPeerLabel = connectedPeerLabel,
+                onDisconnect = { viewModel.disconnectPeer() }
+            )
 
             Spacer(modifier = Modifier.height(10.dp))
 
@@ -307,20 +312,28 @@ fun SyncScreen(viewModel: SyncViewModel) {
                             Text("Scanning network…", color = SyncColors.Subtext, fontSize = 13.sp)
                         }
                     } else if (viewModel.discoveredDevices.isEmpty()) {
-                        Text("No devices found. Make sure Windows agent is running on the same network.", color = SyncColors.Subtext, fontSize = 13.sp)
+                        Text("No devices found. Make sure peer DeviceSync is running on the same Wi-Fi or hotspot.", color = SyncColors.Subtext, fontSize = 13.sp)
                     } else {
-                        viewModel.discoveredDevices.forEach { (ip, name) ->
+                        viewModel.discoveredDevices.forEach { device ->
+                            val icon = if (device.platform == "windows") "💻" else "📱"
                             Row(
                                 modifier = Modifier.fillMaxWidth().padding(vertical = 6.dp),
                                 horizontalArrangement = Arrangement.SpaceBetween,
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
                                 Column(modifier = Modifier.weight(1f)) {
-                                    Text(name, color = SyncColors.Text, fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
-                                    Text(ip, color = SyncColors.Overlay, fontSize = 10.sp)
+                                    Text("$icon ${device.name}", color = SyncColors.Text, fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
+                                    Text(device.ip, color = SyncColors.Overlay, fontSize = 10.sp)
+                                }
+                                TextButton(onClick = {
+                                    viewModel.connectToDiscoveredDevice(device) { ok ->
+                                        if (ok) showAvailableDevices = false
+                                    }
+                                }) {
+                                    Text("Connect", color = SyncColors.Green, fontWeight = FontWeight.SemiBold, fontSize = 12.sp)
                                 }
                             }
-                            HorizontalDivider(color = SyncColors.Surface0)
+                            HorizontalDivider(color = SyncColors.Surface1)
                         }
                     }
                 }

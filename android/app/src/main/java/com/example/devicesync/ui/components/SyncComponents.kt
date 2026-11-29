@@ -48,6 +48,8 @@ object SyncColors {
 @Composable
 fun ConnectionStatusCard(
     connectedClients: Int,
+    connectedPeerLabel: String? = null,
+    onDisconnect: (() -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     val isConnected = connectedClients > 0
@@ -68,19 +70,26 @@ fun ConnectionStatusCard(
                     .background(if (isConnected) SyncColors.Green else SyncColors.Red)
             )
             Spacer(modifier = Modifier.width(12.dp))
-            Column {
+            Column(modifier = Modifier.weight(1f)) {
                 Text(
-                    text = if (isConnected) "Windows Connected ✓" else "Waiting for Windows...",
+                    text = if (isConnected) "Connected ✓" else "Waiting for peer...",
                     color = SyncColors.Text,
                     fontWeight = FontWeight.SemiBold,
                     fontSize = 15.sp
                 )
                 Text(
-                    text = if (isConnected) "$connectedClients client(s) connected via WebSocket"
-                    else "Connect to phone hotspot and start Windows agent",
+                    text = if (isConnected) (connectedPeerLabel ?: "$connectedClients peer(s) connected via WebSocket")
+                    else "Connect hotspot / same Wi-Fi, or Discover devices below",
                     color = SyncColors.Overlay,
-                    fontSize = 12.sp
+                    fontSize = 12.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
                 )
+            }
+            if (isConnected && onDisconnect != null) {
+                TextButton(onClick = onDisconnect) {
+                    Text("Disconnect", color = SyncColors.Red, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                }
             }
         }
     }
@@ -491,8 +500,13 @@ fun ClipboardHistoryCard(
                 )
                 Spacer(modifier = Modifier.height(4.dp))
                 Row {
+                    val sourceLabel = when (item.source) {
+                        "android" -> "📱 Android"
+                        "windows" -> "💻 Windows"
+                        else -> "🔗 ${item.source}"
+                    }
                     Text(
-                        text = if (isAndroid) "📱 Android" else "💻 Windows",
+                        text = sourceLabel,
                         color = if (isAndroid) SyncColors.Blue else SyncColors.Mauve,
                         fontSize = 11.sp,
                         fontWeight = FontWeight.Medium

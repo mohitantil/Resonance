@@ -1,4 +1,4 @@
-﻿<Window x:Class="WindowsAgent.MainWindow"
+<Window x:Class="WindowsAgent.MainWindow"
         xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         Title="DeviceSync Local Sync Agent" Icon="app.ico" Height="680" Width="480"
@@ -108,30 +108,36 @@
                 </Border>
                 <StackPanel>
                     <TextBlock Text="DeviceSync" FontSize="20" FontWeight="Bold" Foreground="#CDD6F4"/>
-                    <TextBlock Text="Windows ↔ Android Seamless Sync" FontSize="11" Foreground="#6C7086"/>
+                    <TextBlock Text="Multi-Device Seamless Sync" FontSize="11" Foreground="#6C7086"/>
                 </StackPanel>
             </StackPanel>
-            <Button x:Name="SettingsBtn" Content="&#x2699;" HorizontalAlignment="Right" VerticalAlignment="Center"
+            <Button x:Name="SettingsBtn" Content="⚙" HorizontalAlignment="Right" VerticalAlignment="Center"
                     Background="Transparent" Foreground="#A6ADC8" FontSize="18" BorderThickness="0"
                     Cursor="Hand" Click="SettingsBtn_Click" ToolTip="App Settings"/>
         </Grid>
 
         <!-- Connection Status -->
         <Border Grid.Row="1" Background="#313244" CornerRadius="8" Padding="12" Margin="0,0,0,10">
-            <StackPanel>
-                <StackPanel Orientation="Horizontal">
-                    <Ellipse x:Name="StatusDot" Style="{StaticResource StatusDot}" Fill="#F38BA8"/>
-                    <TextBlock x:Name="StatusText" Text="Waiting for hotspot..." 
-                               FontSize="13" FontWeight="SemiBold" Foreground="#BAC2DE" VerticalAlignment="Center"/>
+            <Grid>
+                <StackPanel>
+                    <StackPanel Orientation="Horizontal">
+                        <Ellipse x:Name="StatusDot" Style="{StaticResource StatusDot}" Fill="#F38BA8"/>
+                        <TextBlock x:Name="StatusText" Text="Waiting for peer..."
+                                   FontSize="13" FontWeight="SemiBold" Foreground="#BAC2DE" VerticalAlignment="Center"/>
+                    </StackPanel>
+                    <TextBlock x:Name="DetailText" Text="Connect to hotspot or same Wi-Fi to begin"
+                               FontSize="11" Foreground="#6C7086" Margin="18,3,0,0"/>
+                    <StackPanel Orientation="Horizontal" Margin="18,6,0,0">
+                        <TextBlock x:Name="EncryptionStatusIcon" Text="🔓" FontSize="11" VerticalAlignment="Center" Margin="0,0,6,0"/>
+                        <TextBlock x:Name="EncryptionStatusText" Text="Not connected"
+                                   FontSize="11" Foreground="#6C7086" VerticalAlignment="Center"/>
+                    </StackPanel>
                 </StackPanel>
-                <TextBlock x:Name="DetailText" Text="Connect to phone's hotspot to begin" 
-                           FontSize="11" Foreground="#6C7086" Margin="18,3,0,0"/>
-                <StackPanel Orientation="Horizontal" Margin="18,6,0,0">
-                    <TextBlock x:Name="EncryptionStatusIcon" Text="🔒" FontSize="11" VerticalAlignment="Center" Margin="0,0,6,0"/>
-                    <TextBlock x:Name="EncryptionStatusText" Text="Not connected" 
-                               FontSize="11" Foreground="#6C7086" VerticalAlignment="Center"/>
-                </StackPanel>
-            </StackPanel>
+                <Button x:Name="DisconnectButton" Content="Disconnect" Click="DisconnectButton_Click"
+                        HorizontalAlignment="Right" VerticalAlignment="Top"
+                        Background="#45475A" Foreground="#F38BA8" FontSize="10" FontWeight="SemiBold"
+                        Padding="8,4" BorderThickness="0" Cursor="Hand" Visibility="Collapsed"/>
+            </Grid>
         </Border>
 
         <!-- Mode Switcher Tabs -->
@@ -140,13 +146,13 @@
                 <ColumnDefinition Width="*"/>
                 <ColumnDefinition Width="*"/>
             </Grid.ColumnDefinitions>
-            <Button x:Name="TabClipboardBtn" Grid.Column="0" Content="📋 Clipboard" Margin="0,0,4,0" 
+            <Button x:Name="TabClipboardBtn" Grid.Column="0" Content="📋 Clipboard" Margin="0,0,4,0"
                     Style="{StaticResource TabBtn}" Background="#45475A" Click="OnTabClipboardClicked"/>
-            <Button x:Name="TabTransfersBtn" Grid.Column="1" Content="📁 Transfers" Margin="4,0,0,0" 
+            <Button x:Name="TabTransfersBtn" Grid.Column="1" Content="📁 Transfers" Margin="4,0,0,0"
                     Style="{StaticResource TabBtn}" Background="#313244" Click="OnTabTransfersClicked"/>
         </Grid>
 
-        <!-- Active Transfers Panel (replaces single ProgressCard) -->
+        <!-- Active Transfers Panel -->
         <Border x:Name="ActiveTransfersPanel" Grid.Row="3" Background="#313244" CornerRadius="8" Padding="8" Margin="0,0,0,10" Visibility="Collapsed">
             <StackPanel>
                 <TextBlock Text="⚡ Active Transfers" FontSize="11" FontWeight="SemiBold" Foreground="#A6ADC8" Margin="2,0,0,4"/>
@@ -207,19 +213,16 @@
 
         <!-- Tab Content Area -->
         <Grid Grid.Row="4">
-            <!-- ════════════════════════════════════════════════════════════ -->
-            <!-- CLIPBOARD VIEW                                              -->
-            <!-- ════════════════════════════════════════════════════════════ -->
+            <!-- CLIPBOARD VIEW -->
             <Grid x:Name="ClipboardView" Visibility="Visible">
                 <Grid.RowDefinitions>
-                    <RowDefinition Height="Auto"/> <!-- Quick Send Controls -->
-                    <RowDefinition Height="Auto"/> <!-- Section Header -->
-                    <RowDefinition Height="*"/>    <!-- Clipboard List -->
+                    <RowDefinition Height="Auto"/>
+                    <RowDefinition Height="Auto"/>
+                    <RowDefinition Height="*"/>
                 </Grid.RowDefinitions>
 
-                <!-- Quick Send Controls -->
                 <StackPanel Grid.Row="0" Margin="0,0,0,10">
-                    <Button x:Name="SendCurrentClipboardBtn" Content="📋 Send Windows Clipboard to Phone" 
+                    <Button x:Name="SendCurrentClipboardBtn" Content="📋 Send Clipboard to Peer"
                             Style="{StaticResource ActionBtn}" Background="#CBA6F7" Foreground="#1E1E2E"
                             Click="OnSendCurrentClipboardClicked"/>
 
@@ -229,19 +232,19 @@
                                 <ColumnDefinition Width="*"/>
                                 <ColumnDefinition Width="Auto"/>
                             </Grid.ColumnDefinitions>
-                            <TextBox x:Name="ManualClipboardInput" Grid.Column="0" 
-                                     Background="#181825" Foreground="#CDD6F4" BorderBrush="#45475A" BorderThickness="1" 
+                            <TextBox x:Name="ManualClipboardInput" Grid.Column="0"
+                                     Background="#181825" Foreground="#CDD6F4" BorderBrush="#45475A" BorderThickness="1"
                                      Padding="8,6" FontSize="12" VerticalAlignment="Center"
-                                     ToolTip="Type or paste any text to send to phone"
+                                     ToolTip="Type or paste any text to send to connected peer"
                                      KeyDown="OnManualClipboardInputKeyDown"/>
-                            <Button x:Name="ManualClipboardSendBtn" Grid.Column="1" Content="Send ⚡" 
+                            <Button x:Name="ManualClipboardSendBtn" Grid.Column="1" Content="Send ⚡"
                                     Style="{StaticResource SmallBtn}" Background="#A6E3A1" Foreground="#1E1E2E" FontWeight="SemiBold"
                                     Margin="6,0,0,0" Padding="12,6" Click="OnManualClipboardSendClicked"/>
                         </Grid>
                     </Border>
                 </StackPanel>
 
-                <TextBlock Grid.Row="1" Text="📋 Clipboard Journal (click to re-send to phone)" 
+                <TextBlock Grid.Row="1" Text="📋 Clipboard Journal (double-click to re-send)"
                            FontSize="12" Foreground="#A6ADC8" Margin="2,0,0,6"/>
 
                 <Border Grid.Row="2" Background="#313244" CornerRadius="8" Padding="4">
@@ -257,7 +260,7 @@
                                             <ColumnDefinition Width="Auto"/>
                                         </Grid.ColumnDefinitions>
                                         <StackPanel Grid.Column="0">
-                                            <TextBlock Text="{Binding Content}" TextTrimming="CharacterEllipsis" 
+                                            <TextBlock Text="{Binding Content}" TextTrimming="CharacterEllipsis"
                                                        MaxHeight="40" Foreground="#CDD6F4"/>
                                             <StackPanel Orientation="Horizontal" Margin="0,4,0,0">
                                                 <TextBlock Text="{Binding Source}" FontSize="10" Foreground="#89B4FA"
@@ -265,7 +268,7 @@
                                                 <TextBlock Text="{Binding TimeDisplay}" FontSize="10" Foreground="#6C7086"/>
                                             </StackPanel>
                                         </StackPanel>
-                                        <TextBlock Grid.Column="1" Text="Send ↗" FontSize="10" Foreground="#CBA6F7" 
+                                        <TextBlock Grid.Column="1" Text="Send ↗" FontSize="10" Foreground="#CBA6F7"
                                                    VerticalAlignment="Center" Margin="6,0,2,0"/>
                                     </Grid>
                                 </Border>
@@ -275,35 +278,30 @@
                 </Border>
             </Grid>
 
-            <!-- ════════════════════════════════════════════════════════════ -->
-            <!-- FILE TRANSFERS VIEW                                         -->
-            <!-- ════════════════════════════════════════════════════════════ -->
+            <!-- FILE TRANSFERS VIEW -->
             <Grid x:Name="TransfersView" Visibility="Collapsed">
                 <Grid.RowDefinitions>
-                    <RowDefinition Height="Auto"/> <!-- Send Actions & Drop Zone -->
-                    <RowDefinition Height="Auto"/> <!-- Storage Path Settings -->
-                    <RowDefinition Height="Auto"/> <!-- Header -->
-                    <RowDefinition Height="*"/>    <!-- Transfers List -->
+                    <RowDefinition Height="Auto"/>
+                    <RowDefinition Height="Auto"/>
+                    <RowDefinition Height="Auto"/>
+                    <RowDefinition Height="*"/>
                 </Grid.RowDefinitions>
 
-                <!-- Send Actions & Drop Area -->
                 <StackPanel Grid.Row="0" Margin="0,0,0,10">
-                    <Button Content="📤 Select &amp; Send Files (Photos, Videos, Docs)" Style="{StaticResource ActionBtn}" 
+                    <Button Content="📤 Select &amp; Send Files (Photos, Videos, Docs)" Style="{StaticResource ActionBtn}"
                             Click="OnSelectFilesClicked"/>
 
-                    <!-- Drag & Drop Zone Box -->
-                    <Border Margin="0,8,0,0" Background="#313244" BorderBrush="#45475A" BorderThickness="1.5" 
+                    <Border Margin="0,8,0,0" Background="#313244" BorderBrush="#45475A" BorderThickness="1.5"
                             CornerRadius="8" Padding="12">
                         <StackPanel HorizontalAlignment="Center">
-                            <TextBlock Text="📥 Drag &amp; Drop files here to beam to Android" 
+                            <TextBlock Text="📥 Drag &amp; Drop files here to beam to peer"
                                        FontSize="12" Foreground="#BAC2DE" HorizontalAlignment="Center"/>
-                            <TextBlock Text="Any photo, 4K video, PDF, or folder" 
+                            <TextBlock Text="Any photo, 4K video, PDF, or folder"
                                        FontSize="10" Foreground="#6C7086" HorizontalAlignment="Center" Margin="0,2,0,0"/>
                         </StackPanel>
                     </Border>
                 </StackPanel>
 
-                <!-- Storage Location Card -->
                 <Border Grid.Row="1" Background="#313244" CornerRadius="8" Padding="10" Margin="0,0,0,10">
                     <Grid>
                         <Grid.RowDefinitions>
@@ -317,19 +315,17 @@
                                 <Button Content="Open Folder" Style="{StaticResource SmallBtn}" Click="OnOpenDownloadFolderClicked"/>
                             </StackPanel>
                         </Grid>
-                        <TextBlock x:Name="DownloadPathText" Grid.Row="1" Text="C:\Users\...\Downloads\SyncDevice" 
+                        <TextBlock x:Name="DownloadPathText" Grid.Row="1" Text="C:\Users\...\Downloads\SyncDevice"
                                    FontSize="11" Foreground="#89B4FA" TextTrimming="CharacterEllipsis" Margin="0,4,0,0"/>
                     </Grid>
                 </Border>
 
-                <!-- Transfer History Section Header -->
                 <Grid Grid.Row="2" Margin="2,0,0,6">
                     <TextBlock Text="📁 Transfer History" FontSize="12" Foreground="#A6ADC8" HorizontalAlignment="Left"/>
-                    <Button x:Name="SendToMenuBtn" Content="⚡ Add to Right-Click Menu" Style="{StaticResource SmallBtn}" 
+                    <Button x:Name="SendToMenuBtn" Content="⚡ Add to Right-Click Menu" Style="{StaticResource SmallBtn}"
                             HorizontalAlignment="Right" Click="OnRegisterSendToClicked"/>
                 </Grid>
 
-                <!-- Transfers List -->
                 <Border Grid.Row="3" Background="#313244" CornerRadius="8" Padding="4">
                     <ListBox x:Name="TransfersList" Background="Transparent" BorderThickness="0"
                              Foreground="#CDD6F4" FontSize="12" ScrollViewer.HorizontalScrollBarVisibility="Disabled"
@@ -347,7 +343,7 @@
                                         <TextBlock Grid.Column="0" Text="{Binding IconText}" FontSize="18" VerticalAlignment="Center" Margin="0,0,10,0"/>
 
                                         <StackPanel Grid.Column="1" VerticalAlignment="Center">
-                                            <TextBlock Text="{Binding FileName}" TextTrimming="CharacterEllipsis" 
+                                            <TextBlock Text="{Binding FileName}" TextTrimming="CharacterEllipsis"
                                                        FontWeight="SemiBold" Foreground="#CDD6F4"/>
                                             <StackPanel Orientation="Horizontal" Margin="0,2,0,0">
                                                 <TextBlock Text="{Binding DirectionDisplay}" FontSize="10" Foreground="{Binding DirectionColor}"
@@ -367,20 +363,24 @@
             </Grid>
         </Grid>
 
-        <!-- Drop Overlay (Appears during DragOver) -->
-        <Border x:Name="DropOverlay" Grid.Row="0" Grid.RowSpan="5" Background="#EE1E1E2E" 
+        <!-- Drop Overlay -->
+        <Border x:Name="DropOverlay" Grid.Row="0" Grid.RowSpan="5" Background="#EE1E1E2E"
                 CornerRadius="12" BorderBrush="#CBA6F7" BorderThickness="2" Visibility="Collapsed">
             <StackPanel HorizontalAlignment="Center" VerticalAlignment="Center">
                 <TextBlock Text="✨" FontSize="42" HorizontalAlignment="Center"/>
-                <TextBlock Text="Drop files to send to Android" FontSize="16" FontWeight="Bold" Foreground="#CDD6F4" HorizontalAlignment="Center" Margin="0,10,0,0"/>
+                <TextBlock Text="Drop files to send to peer" FontSize="16" FontWeight="Bold" Foreground="#CDD6F4" HorizontalAlignment="Center" Margin="0,10,0,0"/>
                 <TextBlock Text="Supports photos, videos, and all documents" FontSize="12" Foreground="#A6ADC8" HorizontalAlignment="Center" Margin="0,4,0,0"/>
             </StackPanel>
         </Border>
 
         <!-- Footer -->
         <StackPanel Grid.Row="5" Orientation="Horizontal" HorizontalAlignment="Center" Margin="0,8,0,0">
-            <TextBlock x:Name="FooterText" Text="Scanning for Android agent on port 7777..." 
+            <TextBlock x:Name="FooterText" Text="Listening &amp; scanning on port 7777..."
                        FontSize="10" Foreground="#585B70" VerticalAlignment="Center"/>
+            <TextBlock Text=" · " FontSize="10" Foreground="#45475A" VerticalAlignment="Center"/>
+            <Button x:Name="AvailableDevicesButton" Content="📡 Discover" Click="DiscoverButton_Click"
+                    Background="Transparent" BorderThickness="0" Foreground="#A6E3A1" FontSize="10"
+                    Cursor="Hand" Padding="2,0" VerticalAlignment="Center"/>
             <TextBlock Text=" · " FontSize="10" Foreground="#45475A" VerticalAlignment="Center"/>
             <Button x:Name="DirectIpButton" Content="Direct IP" Click="DirectIpButton_Click"
                     Background="Transparent" BorderThickness="0" Foreground="#89B4FA" FontSize="10"
@@ -388,19 +388,19 @@
         </StackPanel>
 
         <!-- Direct IP Dialog Overlay -->
-        <Border x:Name="DirectIpOverlay" Grid.Row="0" Grid.RowSpan="6" Background="#CC11111B" 
+        <Border x:Name="DirectIpOverlay" Grid.Row="0" Grid.RowSpan="6" Background="#CC11111B"
                 CornerRadius="12" Visibility="Collapsed" Panel.ZIndex="100">
             <Border Width="340" Background="#1E1E2E" CornerRadius="12" Padding="20"
                     BorderBrush="#313244" BorderThickness="1" HorizontalAlignment="Center" VerticalAlignment="Center">
                 <StackPanel>
-                    <TextBlock Text="Connect to Android Device" FontSize="15" FontWeight="Bold" Foreground="#CDD6F4"/>
-                    <TextBlock Text="Enter the IP address shown on your Android app or notification:" 
+                    <TextBlock Text="Connect to Device" FontSize="15" FontWeight="Bold" Foreground="#CDD6F4"/>
+                    <TextBlock Text="Enter the IP address shown on the peer device (Android or Windows):"
                                FontSize="11" Foreground="#A6ADC8" Margin="0,6,0,12" TextWrapping="Wrap"/>
-                    
-                    <TextBox x:Name="DirectIpInput" Background="#181825" Foreground="#CDD6F4" 
+
+                    <TextBox x:Name="DirectIpInput" Background="#181825" Foreground="#CDD6F4"
                              BorderBrush="#45475A" BorderThickness="1" Padding="8,6" FontSize="13" Margin="0,0,0,14"
                              KeyDown="DirectIpInput_KeyDown"/>
-                    
+
                     <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
                         <Button Content="Cancel" Click="DirectIpCancel_Click" Width="80" Height="30"
                                 Background="Transparent" Foreground="#A6ADC8" BorderBrush="#45475A" BorderThickness="1"
@@ -412,20 +412,106 @@
                 </StackPanel>
             </Border>
         </Border>
-        <!-- Settings Dialog Overlay -->
-        <Border x:Name="SettingsOverlay" Grid.Row="0" Grid.RowSpan="6" Background="#CC11111B"
+
+        <!-- Available Devices Overlay -->
+        <Border x:Name="AvailableDevicesOverlay" Grid.Row="0" Grid.RowSpan="6" Background="#CC11111B"
                 CornerRadius="12" Visibility="Collapsed" Panel.ZIndex="101">
-            <Border Width="340" Background="#1E1E2E" CornerRadius="12" Padding="20"
+            <Border Width="360" Background="#1E1E2E" CornerRadius="12" Padding="20"
                     BorderBrush="#313244" BorderThickness="1" HorizontalAlignment="Center" VerticalAlignment="Center">
                 <StackPanel>
-                    <TextBlock Text="&#x2699; Settings" FontSize="15" FontWeight="Bold" Foreground="#CDD6F4" Margin="0,0,0,12"/>
+                    <TextBlock Text="📡 Available Devices" FontSize="15" FontWeight="Bold" Foreground="#CDD6F4"/>
+                    <TextBlock x:Name="ScanningStatusText" Text="Scanning Wi-Fi &amp; hotspot..."
+                               FontSize="11" Foreground="#A6ADC8" Margin="0,6,0,10"/>
+
+                    <ListBox x:Name="AvailableDevicesList" Background="#181825" BorderBrush="#313244" BorderThickness="1"
+                             MaxHeight="210" Margin="0,0,0,14" ScrollViewer.HorizontalScrollBarVisibility="Disabled">
+                        <ListBox.ItemTemplate>
+                            <DataTemplate>
+                                <Grid Margin="4,4">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*"/>
+                                        <ColumnDefinition Width="Auto"/>
+                                    </Grid.ColumnDefinitions>
+                                    <StackPanel Grid.Column="0" VerticalAlignment="Center">
+                                        <TextBlock Text="{Binding DisplayLabel}" Foreground="#CDD6F4" FontSize="12" FontWeight="SemiBold"/>
+                                        <TextBlock Text="{Binding Ip}" Foreground="#6C7086" FontSize="10"/>
+                                    </StackPanel>
+                                    <Button Grid.Column="1" Content="Connect" Tag="{Binding Ip}" Click="AvailableDeviceConnect_Click"
+                                            Background="#A6E3A1" Foreground="#11111B" FontSize="11" FontWeight="SemiBold"
+                                            Padding="10,4" BorderThickness="0" Cursor="Hand"/>
+                                </Grid>
+                            </DataTemplate>
+                        </ListBox.ItemTemplate>
+                    </ListBox>
+
+                    <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
+                        <Button x:Name="RescanDevicesBtn" Content="Rescan" Click="DiscoverRescan_Click" Width="80" Height="30"
+                                Background="Transparent" Foreground="#89B4FA" BorderBrush="#45475A" BorderThickness="1"
+                                Margin="0,0,8,0" Cursor="Hand"/>
+                        <Button Content="Close" Click="DiscoverClose_Click" Width="80" Height="30"
+                                Background="#313244" Foreground="#CDD6F4" BorderThickness="0" Cursor="Hand"/>
+                    </StackPanel>
+                </StackPanel>
+            </Border>
+        </Border>
+
+        <!-- Inbound Peer Connection Approval Overlay -->
+        <Border x:Name="ApprovalOverlay" Grid.Row="0" Grid.RowSpan="6" Background="#CC11111B"
+                CornerRadius="12" Visibility="Collapsed" Panel.ZIndex="103">
+            <Border Width="340" Background="#1E1E2E" CornerRadius="12" Padding="20"
+                    BorderBrush="#CBA6F7" BorderThickness="1" HorizontalAlignment="Center" VerticalAlignment="Center">
+                <StackPanel>
+                    <TextBlock Text="New Device Connection" FontSize="15" FontWeight="Bold" Foreground="#CDD6F4"/>
+                    <TextBlock x:Name="ApprovalPromptText" Text="Allow connection from peer?"
+                               FontSize="12" Foreground="#A6ADC8" Margin="0,8,0,16" TextWrapping="Wrap"/>
+                    <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
+                        <Button Content="Decline" Click="ApprovalDecline_Click" Width="80" Height="30"
+                                Background="Transparent" Foreground="#F38BA8" BorderBrush="#45475A" BorderThickness="1"
+                                Margin="0,0,8,0" Cursor="Hand"/>
+                        <Button Content="Approve" Click="ApprovalApprove_Click" Width="80" Height="30"
+                                Background="#A6E3A1" Foreground="#11111B" FontWeight="SemiBold" BorderThickness="0"
+                                Cursor="Hand"/>
+                    </StackPanel>
+                </StackPanel>
+            </Border>
+        </Border>
+
+        <!-- Settings Dialog Overlay -->
+        <Border x:Name="SettingsOverlay" Grid.Row="0" Grid.RowSpan="6" Background="#CC11111B"
+                CornerRadius="12" Visibility="Collapsed" Panel.ZIndex="102">
+            <Border Width="360" Background="#1E1E2E" CornerRadius="12" Padding="20"
+                    BorderBrush="#313244" BorderThickness="1" HorizontalAlignment="Center" VerticalAlignment="Center">
+                <StackPanel>
+                    <TextBlock Text="⚙ Settings" FontSize="15" FontWeight="Bold" Foreground="#CDD6F4" Margin="0,0,0,12"/>
                     <TextBlock Text="Device Display Name" FontSize="11" Foreground="#A6ADC8" Margin="0,0,0,4"/>
                     <TextBox x:Name="DeviceNameInput" Background="#181825" Foreground="#CDD6F4"
-                             BorderBrush="#45475A" BorderThickness="1" Padding="8,6" FontSize="13" Margin="0,0,0,14"
+                             BorderBrush="#45475A" BorderThickness="1" Padding="8,6" FontSize="13" Margin="0,0,0,12"
                              MaxLength="64"/>
                     <TextBlock Text="Download Folder" FontSize="11" Foreground="#A6ADC8" Margin="0,0,0,4"/>
                     <TextBlock x:Name="SettingsDownloadPath" FontSize="11" Foreground="#6C7086"
-                               TextWrapping="Wrap" Margin="0,0,0,16"/>
+                               TextWrapping="Wrap" Margin="0,0,0,12"/>
+
+                    <TextBlock Text="Trusted Devices" FontSize="11" Foreground="#A6ADC8" Margin="0,0,0,4"/>
+                    <ListBox x:Name="TrustedDevicesList" Background="#181825" BorderBrush="#313244" BorderThickness="1"
+                             MaxHeight="130" Margin="0,0,0,14" ScrollViewer.HorizontalScrollBarVisibility="Disabled">
+                        <ListBox.ItemTemplate>
+                            <DataTemplate>
+                                <Grid Margin="4,3">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*"/>
+                                        <ColumnDefinition Width="Auto"/>
+                                    </Grid.ColumnDefinitions>
+                                    <StackPanel Grid.Column="0">
+                                        <TextBlock Text="{Binding DeviceName}" Foreground="#CDD6F4" FontSize="11" FontWeight="SemiBold"/>
+                                        <TextBlock Text="{Binding MetaLabel}" Foreground="#6C7086" FontSize="9"/>
+                                    </StackPanel>
+                                    <Button Grid.Column="1" Content="Revoke" Tag="{Binding DeviceId}" Click="RevokeTrustedDevice_Click"
+                                            Background="Transparent" Foreground="#F38BA8" BorderThickness="0" FontSize="11" Cursor="Hand"/>
+                                </Grid>
+                            </DataTemplate>
+                        </ListBox.ItemTemplate>
+                    </ListBox>
+
                     <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
                         <Button Content="Cancel" Click="SettingsCancel_Click" Width="80" Height="30"
                                 Background="Transparent" Foreground="#A6ADC8" BorderBrush="#45475A" BorderThickness="1"

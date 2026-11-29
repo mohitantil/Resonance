@@ -27,6 +27,28 @@ object StoragePreferences {
     private const val KEY_CUSTOM_URI = "custom_storage_tree_uri"
     private const val KEY_USE_CUSTOM = "use_custom_storage"
     private const val KEY_DEVICE_NAME = "device_display_name"
+    private const val KEY_DEVICE_ID = "persistent_device_id"
+    private const val KEY_LAST_PEER_IP = "last_connected_peer_ip"
+
+    fun getOrCreateDeviceId(context: Context): String {
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val existing = prefs.getString(KEY_DEVICE_ID, null)
+        if (!existing.isNullOrBlank()) return existing
+        val created = java.util.UUID.randomUUID().toString()
+        prefs.edit().putString(KEY_DEVICE_ID, created).apply()
+        return created
+    }
+
+    fun getLastPeerIp(context: Context): String? {
+        return context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getString(KEY_LAST_PEER_IP, null)?.takeIf { it.isNotBlank() }
+    }
+
+    fun setLastPeerIp(context: Context, ip: String?) {
+        val editor = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
+        if (ip.isNullOrBlank()) editor.remove(KEY_LAST_PEER_IP) else editor.putString(KEY_LAST_PEER_IP, ip.trim())
+        editor.apply()
+    }
 
     fun getDeviceName(context: Context): String {
         val saved = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)

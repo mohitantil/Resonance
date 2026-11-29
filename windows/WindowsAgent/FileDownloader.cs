@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 
 using System.Collections.Generic;
 
@@ -416,7 +416,7 @@ namespace WindowsAgent
         /// Windows Defender Real-Time Protection frequently scans newly closed .part files for 50-300ms.
         /// Retrying File.Move prevents a completed multi-GB download from failing with ERROR_SHARING_VIOLATION.
         /// </summary>
-        private static async Task MoveFileWithRetryAsync(string sourcePath, string destPath, CancellationToken ct)
+        internal static async Task MoveFileWithRetryAsync(string sourcePath, string destPath, CancellationToken ct)
         {
             const int maxAttempts = 8;
             for (int attempt = 1; attempt <= maxAttempts; attempt++)

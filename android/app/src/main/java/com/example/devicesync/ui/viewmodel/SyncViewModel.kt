@@ -10,6 +10,7 @@ import androidx.compose.runtime.setValue
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.devicesync.ClipboardPayload
+import com.example.devicesync.DiscoveredDevice
 import com.example.devicesync.FileTransferManager
 import com.example.devicesync.FormatUtils
 import com.example.devicesync.SyncForegroundService
@@ -20,11 +21,6 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
-import kotlinx.coroutines.Dispatchers
-import java.net.DatagramPacket
-import java.net.DatagramSocket
-import java.net.InetAddress
 import java.util.UUID
 
 /**
@@ -80,9 +76,11 @@ class SyncViewModel(application: Application) : AndroidViewModel(application) {
     var deviceName by mutableStateOf(StoragePreferences.getDeviceName(application))
         private set
 
-    /** Discovered LAN devices: list of (ip, deviceName) pairs */
-    var discoveredDevices by mutableStateOf<List<Pair<String, String>>>(emptyList())
+    /** Discovered LAN/hotspot peers */
+    var discoveredDevices by mutableStateOf<List<DiscoveredDevice>>(emptyList())
         private set
+
+    val connectedPeerLabel: StateFlow<String?> = SyncForegroundService.connectedPeerLabel
 
     var isScanning by mutableStateOf(false)
         private set
@@ -229,41 +227,32 @@ class SyncViewModel(application: Application) : AndroidViewModel(application) {
         deviceName = name.trim()
     }
 
-    // ── LAN Device Discovery ─────────────────────────────────────────────
+    // ── LAN / Hotspot Peer Discovery & Manual Connection ────────────────
 
-    /** UDP broadcast on port 7777, collect devicesync_pong replies for 1.5 s */
     fun scanForDevices() {
         if (isScanning) return
         isScanning = true
         discoveredDevices = emptyList()
         viewModelScope.launch {
-            val found = mutableListOf<Pair<String, String>>()
-            withContext(Dispatchers.IO) {
-                try {
-                    val socket = DatagramSocket().apply { broadcast = true; soTimeout = 1500 }
-                    val ping = "{\"type\":\"devicesync_ping\"}".toByteArray(Charsets.UTF_8)
-                    // broadcast to 255.255.255.255
-                    socket.send(DatagramPacket(ping, ping.size, InetAddress.getByName("255.255.255.255"), 7777))
-                    val buf = ByteArray(1024)
-                    val deadline = System.currentTimeMillis() + 1500L
-                    while (System.currentTimeMillis() < deadline) {
-                        try {
-                            val pkt = DatagramPacket(buf, buf.size)
-                            socket.receive(pkt)
-                            val msg = String(pkt.data, 0, pkt.length, Charsets.UTF_8)
-                            if (msg.contains("devicesync_pong")) {
-                                val ip = pkt.address.hostAddress ?: continue
-                                // parse device name from JSON
-                                val name = Regex("\"device\"\\s*:\\s*\"([^\"]+)\"").find(msg)?.groupValues?.getOrNull(1) ?: ip
-                                if (found.none { it.first == ip }) found.add(Pair(ip, name))
-                            }
-                        } catch (_: Exception) { break }
-                    }
-                    socket.close()
-                } catch (_: Exception) {}
-            }
+            val found = SyncForegroundService.discoverPeers()
             discoveredDevices = found
             isScanning = false
+        }
+    }
+
+    fun connectToDiscoveredDevice(device: DiscoveredDevice, onResult: (Boolean) -> Unit = {}) {
+        viewModelScope.launch {
+            showStatus("Connecting to ${device.name}...")
+            val ok = SyncForegroundService.connectToPeer(device.ip)
+            showStatus(if (ok) "Connected to ${device.name} ✓" else "Could not connect to ${device.name}")
+            onResult(ok)
+        }
+    }
+
+    fun disconnectPeer() {
+        viewModelScope.launch {
+            SyncForegroundService.manualDisconnect()
+            showStatus("Disconnected")
         }
     }
 
@@ -294,10 +283,13 @@ class SyncViewModel(application: Application) : AndroidViewModel(application) {
         )
 
         if (inserted) {
+            val ctx = getApplication<Application>()
             val payload = ClipboardPayload(
                 clipboardId = newId,
                 source = "android",
-                content = text
+                content = text,
+                senderDeviceId = StoragePreferences.getOrCreateDeviceId(ctx),
+                senderName = StoragePreferences.getDeviceName(ctx)
             )
             SyncForegroundService.sendEncryptedToAllClients(gson.toJson(payload))
         }

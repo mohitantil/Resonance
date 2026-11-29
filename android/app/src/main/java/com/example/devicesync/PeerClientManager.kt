@@ -1,0 +1,668 @@
+package com.example.devicesync
+
+import android.content.Context
+import android.util.Log
+import com.example.devicesync.crypto.SessionCrypto
+import com.example.devicesync.data.StoragePreferences
+import com.example.devicesync.data.TransferRepository
+import com.example.devicesync.data.TrustedDevice
+import com.example.devicesync.data.TrustedDeviceDao
+import com.google.gson.Gson
+import com.google.gson.JsonParser
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
+import kotlinx.coroutines.withContext
+import java.io.BufferedInputStream
+import java.io.BufferedOutputStream
+import java.io.IOException
+import java.io.InputStream
+import java.io.OutputStream
+import java.net.DatagramPacket
+import java.net.DatagramSocket
+import java.net.HttpURLConnection
+import java.net.Inet4Address
+import java.net.InetAddress
+import java.net.NetworkInterface
+import java.net.URL
+import java.net.URLEncoder
+import java.util.Collections
+import java.util.concurrent.ConcurrentHashMap
+
+data class DiscoveredDevice(
+    val ip: String,
+    val name: String,
+    val platform: String = "unknown",
+    val deviceId: String = "",
+    val isHotspot: Boolean = false
+)
+
+/**
+ * Symmetric outbound peer client running inside SyncForegroundService.
+ * Enables an Android device to connect as Client to either another Android phone
+ * or a Windows PC running PeerServer, with identical E2EE, hotspot zero-copy streaming,
+ * 5 GB chunked transfers, heartbeat ping/pong, and background reconnect persistence.
+ */
+class PeerClientManager(
+    private val context: Context,
+    private val scope: CoroutineScope,
+    private val transferRepo: TransferRepository,
+    private val trustedDeviceDao: TrustedDeviceDao,
+    private val onClipboardPayload: suspend (clipboardId: String, source: String, senderDeviceId: String?, senderName: String?, content: String) -> Unit,
+    private val onNotificationUpdate: (String) -> Unit,
+    private val onFileReceivedNotify: (fileName: String, uri: android.net.Uri, mimeType: String, peerName: String) -> Unit,
+    private val onStateChanged: () -> Unit
+) {
+    companion object {
+        private const val TAG = "PeerClient"
+        private const val PORT = 7777
+    }
+
+    private val gson = Gson()
+    private val crypto = SessionCrypto()
+    private val activeDownloadTokens = Collections.synchronizedSet(HashSet<String>())
+
+    @Volatile private var wsClient: SimpleWebSocketClient? = null
+    @Volatile private var wsJob: Job? = null
+    @Volatile private var heartbeatJob: Job? = null
+    @Volatile var sessionToken: String? = null
+        private set
+    @Volatile var connectedPeerIp: String? = null
+        private set
+    @Volatile var connectedPeerDeviceId: String? = null
+        private set
+    @Volatile var connectedPeerName: String? = null
+        private set
+    @Volatile var connectedPeerPlatform: String? = null
+        private set
+    @Volatile var isHotspotMode: Boolean = true
+        private set
+    @Volatile var manuallyDisconnected: Boolean = false
+        private set
+    @Volatile var wasRejectedByPeer: Boolean = false
+        private set
+
+    private val _connectedPeerLabel = MutableStateFlow<String?>(null)
+    val connectedPeerLabel: StateFlow<String?> = _connectedPeerLabel.asStateFlow()
+
+    val isConnected: Boolean
+        get() = wsClient?.isOpen == true
+
+    val isAuthenticated: Boolean
+        get() = isConnected && crypto.isEstablished && !sessionToken.isNullOrBlank()
+
+    suspend fun probePeerHello(ip: String, timeoutMs: Int = 1200): DiscoveredDevice? = withContext(Dispatchers.IO) {
+        if (isLocalIp(ip)) return@withContext null
+        var conn: HttpURLConnection? = null
+        try {
+            conn = (URL("http://$ip:$PORT/hello").openConnection() as HttpURLConnection).apply {
+                connectTimeout = timeoutMs
+                readTimeout = timeoutMs
+                requestMethod = "GET"
+            }
+            if (conn.responseCode != 200) return@withContext null
+            val body = conn.inputStream.bufferedReader().use { it.readText() }
+            if (!body.contains("protocol") && !body.contains("device")) return@withContext null
+            val obj = JsonParser.parseString(body).asJsonObject
+            val devId = obj.get("deviceId")?.asString ?: ""
+            val myId = StoragePreferences.getOrCreateDeviceId(context)
+            if (devId.isNotEmpty() && devId == myId) return@withContext null
+            val name = obj.get("device")?.asString ?: ip
+            val platform = obj.get("platform")?.asString ?: "unknown"
+            val netMode = obj.get("networkMode")?.asString ?: ""
+            DiscoveredDevice(ip = ip, name = name, platform = platform, deviceId = devId, isHotspot = netMode == "HOTSPOT_DIRECT")
+        } catch (_: Exception) {
+            null
+        } finally {
+            conn?.disconnect()
+        }
+    }
+
+    suspend fun discoverPeers(): List<DiscoveredDevice> = withContext(Dispatchers.IO) {
+        val discovered = ConcurrentHashMap<String, DiscoveredDevice>()
+        val myId = StoragePreferences.getOrCreateDeviceId(context)
+
+        // 1. UDP Broadcast ping on port 7777
+        try {
+            val socket = DatagramSocket().apply { broadcast = true; soTimeout = 1000 }
+            val ping = "{\"type\":\"devicesync_ping\"}".toByteArray(Charsets.UTF_8)
+            socket.send(DatagramPacket(ping, ping.size, InetAddress.getByName("255.255.255.255"), PORT))
+            getSubnetBroadcastAddresses().forEach { bcast ->
+                try { socket.send(DatagramPacket(ping, ping.size, bcast, PORT)) } catch (_: Exception) {}
+            }
+            val buf = ByteArray(1024)
+            val deadline = System.currentTimeMillis() + 1100L
+            while (System.currentTimeMillis() < deadline) {
+                try {
+                    val pkt = DatagramPacket(buf, buf.size)
+                    socket.receive(pkt)
+                    val ip = pkt.address.hostAddress ?: continue
+                    if (isLocalIp(ip)) continue
+                    val msg = String(pkt.data, 0, pkt.length, Charsets.UTF_8)
+                    if (msg.contains("devicesync_pong")) {
+                        val obj = runCatching { JsonParser.parseString(msg).asJsonObject }.getOrNull()
+                        val devId = obj?.get("deviceId")?.asString ?: ""
+                        if (devId.isNotEmpty() && devId == myId) continue
+                        val name = obj?.get("device")?.asString ?: ip
+                        val platform = obj?.get("platform")?.asString ?: "unknown"
+                        discovered[ip] = DiscoveredDevice(ip = ip, name = name, platform = platform, deviceId = devId)
+                    }
+                } catch (_: Exception) {
+                    break
+                }
+            }
+            socket.close()
+        } catch (e: Exception) {
+            Log.d(TAG, "UDP scan exception: ${e.message}")
+        }
+
+        // 2. Probe gateway / hotspot / saved peers directly in case UDP broadcast is blocked on AP isolation
+        val directCandidates = mutableSetOf<String>()
+        StoragePreferences.getLastPeerIp(context)?.let { directCandidates.add(it) }
+        directCandidates.addAll(listOf("192.168.43.1", "192.168.49.1", "192.168.137.1", "172.20.10.1"))
+        directCandidates.addAll(getLocalSubnetIps())
+
+        val sem = Semaphore(24)
+        coroutineScope {
+            directCandidates
+                .filter { !isLocalIp(it) && !discovered.containsKey(it) }
+                .map { ip ->
+                    async {
+                        sem.withPermit {
+                            val peer = probePeerHello(ip, timeoutMs = 450)
+                            if (peer != null && peer.deviceId != myId) {
+                                discovered[ip] = peer
+                            }
+                        }
+                    }
+                }.awaitAll()
+        }
+
+        discovered.values.sortedBy { it.name.lowercase() }
+    }
+
+    suspend fun connectToPeer(ip: String, manual: Boolean = true): Boolean {
+        if (ip.isBlank() || isLocalIp(ip)) return false
+        if (manual) {
+            manuallyDisconnected = false
+            wasRejectedByPeer = false
+        }
+
+        val peerMeta = probePeerHello(ip, timeoutMs = 1500) ?: return false
+        val myId = StoragePreferences.getOrCreateDeviceId(context)
+        if (peerMeta.deviceId.isNotEmpty() && peerMeta.deviceId == myId) return false
+
+        disconnectInternal(manual = false)
+
+        connectedPeerIp = ip
+        connectedPeerDeviceId = peerMeta.deviceId
+        connectedPeerName = peerMeta.name
+        connectedPeerPlatform = peerMeta.platform
+        isHotspotMode = peerMeta.isHotspot
+        StoragePreferences.setLastPeerIp(context, ip)
+
+        val client = SimpleWebSocketClient(host = ip, port = PORT, path = "/sync")
+        wsClient = client
+
+        val authSignal = kotlinx.coroutines.CompletableDeferred<Boolean>()
+
+        wsJob = scope.launch(Dispatchers.IO) {
+            client.connectAndRun(
+                onOpen = {
+                    crypto.generateKeyPair()
+                    val hello = gson.toJson(
+                        mapOf(
+                            "type" to "key_exchange",
+                            "pubKey" to crypto.getPublicKeyBase64(),
+                            "deviceId" to myId,
+                            "deviceName" to StoragePreferences.getDeviceName(context),
+                            "platform" to "android"
+                        )
+                    )
+                    client.sendText(hello)
+
+                    heartbeatJob?.cancel()
+                    heartbeatJob = scope.launch(Dispatchers.IO) {
+                        while (isActive && client.isOpen) {
+                            delay(30_000L)
+                            if (client.isOpen) {
+                                try {
+                                    client.sendText("""{"type":"ping"}""")
+                                } catch (_: Exception) {
+                                    break
+                                }
+                            }
+                        }
+                    }
+                },
+                onTextMessage = { raw ->
+                    handleIncomingWsText(raw, authSignal)
+                },
+                onClosed = { code, _ ->
+                    if (code == 1008) {
+                        wasRejectedByPeer = true
+                    }
+                    if (!authSignal.isCompleted) authSignal.complete(false)
+                    cleanupAfterSocketClose()
+                }
+            )
+        }
+
+        return kotlinx.coroutines.withTimeoutOrNull(65_000L) { authSignal.await() } ?: false
+    }
+
+    fun resetRejection() {
+        wasRejectedByPeer = false
+    }
+
+    fun resetManualDisconnect() {
+        manuallyDisconnected = false
+    }
+
+    suspend fun disconnect(manual: Boolean = true) {
+        disconnectInternal(manual)
+    }
+
+    private suspend fun disconnectInternal(manual: Boolean) {
+        if (manual) manuallyDisconnected = true
+        heartbeatJob?.cancel()
+        heartbeatJob = null
+        val client = wsClient
+        wsClient = null
+        try { client?.close(1000, if (manual) "Manual disconnect" else "Switching connection") } catch (_: Exception) {}
+        wsJob?.cancel()
+        wsJob = null
+        cleanupAfterSocketClose()
+    }
+
+    private fun cleanupAfterSocketClose() {
+        heartbeatJob?.cancel()
+        heartbeatJob = null
+        sessionToken = null
+        crypto.reset()
+        _connectedPeerLabel.value = null
+        onStateChanged()
+    }
+
+    suspend fun sendEncryptedPayload(innerJson: String): Boolean {
+        val client = wsClient ?: return false
+        if (!isAuthenticated) return false
+        return try {
+            val enc = crypto.encrypt(innerJson)
+            val env = gson.toJson(mapOf("type" to "encrypted", "payload" to enc))
+            client.sendText(env)
+            true
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed sending encrypted outbound message", e)
+            false
+        }
+    }
+
+    fun uploadStagedTransfers(transfers: List<FileTransferManager.TransferInfo>) {
+        if (!isAuthenticated || transfers.isEmpty()) return
+        scope.launch(Dispatchers.IO) {
+            for (info in transfers) {
+                uploadSingleTransfer(info)
+            }
+        }
+    }
+
+    private suspend fun uploadSingleTransfer(info: FileTransferManager.TransferInfo) {
+        val ip = connectedPeerIp ?: return
+        val token = sessionToken ?: return
+        val useEncryption = !isHotspotMode
+
+        var conn: HttpURLConnection? = null
+        var succeeded = false
+        try {
+            onNotificationUpdate("Sending: ${info.fileName}...")
+            conn = (URL("http://$ip:$PORT/upload").openConnection() as HttpURLConnection).apply {
+                connectTimeout = 10_000
+                readTimeout = 4 * 3600 * 1000
+                requestMethod = "POST"
+                doOutput = true
+                setRequestProperty("Authorization", "Bearer $token")
+                setRequestProperty("X-Transfer-Id", info.token)
+                setRequestProperty("X-File-Name", URLEncoder.encode(info.fileName, "UTF-8").replace("+", "%20"))
+                setRequestProperty("X-File-Size", info.size.toString())
+                setRequestProperty("X-Encryption-Mode", if (useEncryption) "CHUNKED_AES_GCM" else "NONE")
+                setRequestProperty("Content-Type", info.mimeType)
+                if (useEncryption) {
+                    setChunkedStreamingMode(64 * 1024)
+                } else {
+                    setFixedLengthStreamingMode(info.size)
+                }
+            }
+
+            var lastNotifiedPct = -1
+            var lastNotifiedTimeMs = 0L
+
+            FileTransferManager.openStream(context, info.token)?.use { inputStream ->
+                BufferedOutputStream(conn.outputStream, 64 * 1024).use { outStream ->
+                    val onProgress: (Long) -> Unit = { sent ->
+                        FileTransferManager.updateProgress(info.token, info.fileName, sent, info.size, "in_progress")
+                        if (info.size > 0L) {
+                            val pct = ((sent * 100L) / info.size).toInt().coerceIn(0, 100)
+                            val now = System.currentTimeMillis()
+                            if (pct != lastNotifiedPct && (now - lastNotifiedTimeMs >= 500L || pct == 100)) {
+                                lastNotifiedPct = pct
+                                lastNotifiedTimeMs = now
+                                onNotificationUpdate("Sending ${info.fileName}: $pct%")
+                            }
+                        }
+                    }
+
+                    if (useEncryption) {
+                        crypto.encryptStreamChunked(inputStream, outStream, onProgress)
+                    } else {
+                        copyStream(inputStream, outStream, onProgress)
+                    }
+                    outStream.flush()
+                }
+            } ?: throw IllegalStateException("Cannot open input stream for ${info.fileName}")
+
+            succeeded = conn.responseCode in 200..299
+            onNotificationUpdate(if (succeeded) "Sent: ${info.fileName} ✓" else "Send failed: ${info.fileName}")
+        } catch (e: Exception) {
+            Log.e(TAG, "Outbound upload error for ${info.fileName}", e)
+            onNotificationUpdate("Send failed: ${info.fileName}")
+            succeeded = false
+        } finally {
+            conn?.disconnect()
+            FileTransferManager.markTransferFinished(context, info.token, success = succeeded)
+        }
+    }
+
+    fun fetchAndDownloadPendingTransfers() {
+        if (!isAuthenticated) return
+        val ip = connectedPeerIp ?: return
+        val token = sessionToken ?: return
+
+        scope.launch(Dispatchers.IO) {
+            var conn: HttpURLConnection? = null
+            try {
+                conn = (URL("http://$ip:$PORT/transfers").openConnection() as HttpURLConnection).apply {
+                    connectTimeout = 5_000
+                    readTimeout = 10_000
+                    requestMethod = "GET"
+                    setRequestProperty("Authorization", "Bearer $token")
+                }
+                if (conn.responseCode != 200) return@launch
+                val json = conn.inputStream.bufferedReader().use { it.readText() }
+                val arr = JsonParser.parseString(json).asJsonArray
+                for (el in arr) {
+                    val obj = el.asJsonObject
+                    val tToken = obj.get("token")?.asString ?: continue
+                    val fileName = obj.get("fileName")?.asString ?: "file"
+                    val mimeType = obj.get("mimeType")?.asString ?: "application/octet-stream"
+                    val fileSize = obj.get("size")?.asLong ?: 0L
+                    if (activeDownloadTokens.add(tToken)) {
+                        try {
+                            downloadSingleFile(ip, token, tToken, fileName, mimeType, fileSize)
+                        } finally {
+                            activeDownloadTokens.remove(tToken)
+                        }
+                    }
+                }
+            } catch (e: Exception) {
+                Log.e(TAG, "Failed fetching pending transfers", e)
+            } finally {
+                conn?.disconnect()
+            }
+        }
+    }
+
+    private suspend fun downloadSingleFile(
+        ip: String,
+        authToken: String,
+        transferToken: String,
+        fileName: String,
+        mimeType: String,
+        fileSize: Long
+    ) {
+        if (fileSize < 0L || fileSize > FileTransferManager.MAX_TRANSFER_BYTES) return
+        val cleanName = java.io.File(fileName).name.replace(Regex("[\\\\/:*?\"<>|]"), "_")
+        val destination = StoragePreferences.openDestinationStream(context, cleanName, mimeType) ?: return
+
+        transferRepo.addTransfer(
+            fileName = cleanName,
+            fileSize = fileSize,
+            mimeType = mimeType,
+            direction = "received",
+            status = "in_progress",
+            localUriOrPath = destination.uri.toString(),
+            transferId = transferToken
+        )
+        FileTransferManager.updateProgress(transferToken, cleanName, 0L, fileSize, "in_progress")
+        onNotificationUpdate("Receiving: $cleanName...")
+
+        var conn: HttpURLConnection? = null
+        var succeeded = false
+        var lastNotifiedPct = -1
+        var lastNotifiedTimeMs = 0L
+
+        try {
+            conn = (URL("http://$ip:$PORT/transfer/$transferToken").openConnection() as HttpURLConnection).apply {
+                connectTimeout = 10_000
+                readTimeout = 4 * 3600 * 1000
+                requestMethod = "GET"
+                setRequestProperty("Authorization", "Bearer $authToken")
+            }
+            if (conn.responseCode != 200) throw IOException("HTTP ${conn.responseCode}")
+
+            val encMode = conn.getHeaderField("X-Encryption-Mode") ?: "NONE"
+            val maxAllowed = if (fileSize > 0L) fileSize else FileTransferManager.MAX_TRANSFER_BYTES
+
+            val totalRead = destination.outputStream.use { outStream ->
+                BufferedInputStream(conn.inputStream, 64 * 1024).use { netIn ->
+                    val onProgress: (Long) -> Unit = { received ->
+                        FileTransferManager.updateProgress(transferToken, cleanName, received, fileSize, "in_progress")
+                        if (fileSize > 0L) {
+                            val pct = ((received * 100L) / fileSize).toInt().coerceIn(0, 100)
+                            val now = System.currentTimeMillis()
+                            if (pct != lastNotifiedPct && (now - lastNotifiedTimeMs >= 500L || pct == 100)) {
+                                lastNotifiedPct = pct
+                                lastNotifiedTimeMs = now
+                                onNotificationUpdate("Receiving $cleanName: $pct%")
+                            }
+                        }
+                    }
+                    if (encMode == "CHUNKED_AES_GCM") {
+                        crypto.decryptStreamChunked(netIn, outStream, maxPlainBytes = maxAllowed, onBytesProcessed = onProgress)
+                    } else {
+                        copyStreamBounded(netIn, outStream, fileSize, onProgress)
+                    }
+                }
+            }
+
+            if (fileSize > 0L && totalRead != fileSize) {
+                throw IOException("Incomplete download: expected $fileSize, got $totalRead")
+            }
+
+            StoragePreferences.finalizeDestination(context, destination)
+            FileTransferManager.updateProgress(transferToken, cleanName, totalRead, totalRead, "completed")
+            transferRepo.updateTransferStatus(transferToken, "completed", destination.uri.toString())
+            onNotificationUpdate("Received: $cleanName ✓")
+            onFileReceivedNotify(cleanName, destination.uri, mimeType, connectedPeerName ?: "Peer")
+            succeeded = true
+        } catch (e: Exception) {
+            Log.e(TAG, "Outbound download error for $cleanName", e)
+            StoragePreferences.deleteDestination(context, destination)
+            FileTransferManager.updateProgress(transferToken, cleanName, 0L, fileSize, "failed")
+            transferRepo.updateTransferStatus(transferToken, "failed", null)
+            onNotificationUpdate("Receive failed: $cleanName")
+        } finally {
+            conn?.disconnect()
+            sendDeleteAck(ip, authToken, transferToken, if (succeeded) "completed" else "failed")
+        }
+    }
+
+    private fun sendDeleteAck(ip: String, authToken: String, token: String, status: String) {
+        var conn: HttpURLConnection? = null
+        try {
+            conn = (URL("http://$ip:$PORT/transfer/$token?status=$status").openConnection() as HttpURLConnection).apply {
+                connectTimeout = 4_000
+                readTimeout = 4_000
+                requestMethod = "DELETE"
+                setRequestProperty("Authorization", "Bearer $authToken")
+            }
+            conn.responseCode
+        } catch (_: Exception) {
+        } finally {
+            conn?.disconnect()
+        }
+    }
+
+    private suspend fun handleIncomingWsText(
+        rawJson: String,
+        authSignal: kotlinx.coroutines.CompletableDeferred<Boolean>,
+        isDecrypted: Boolean = false
+    ) {
+        val obj = try {
+            JsonParser.parseString(rawJson).asJsonObject
+        } catch (_: Exception) {
+            return
+        }
+
+        when (obj.get("type")?.asString) {
+            "key_exchange" -> {
+                val remotePub = obj.get("pubKey")?.asString ?: return
+                val tok = obj.get("sessionToken")?.asString ?: return
+                val netMode = obj.get("networkMode")?.asString ?: "SHARED_WIFI_LAN"
+                val devId = obj.get("deviceId")?.asString ?: connectedPeerDeviceId ?: ""
+                val devName = obj.get("deviceName")?.asString ?: connectedPeerName ?: connectedPeerIp ?: "Peer"
+                val plat = obj.get("platform")?.asString ?: connectedPeerPlatform ?: "unknown"
+
+                crypto.deriveSharedSecret(remotePub)
+                sessionToken = tok
+                isHotspotMode = netMode != "SHARED_WIFI_LAN"
+                if (devId.isNotEmpty()) connectedPeerDeviceId = devId
+                connectedPeerName = devName
+                connectedPeerPlatform = plat
+
+                if (devId.isNotEmpty()) {
+                    trustedDeviceDao.insert(TrustedDevice(deviceId = devId, deviceName = devName, approvedAt = System.currentTimeMillis()))
+                }
+
+                _connectedPeerLabel.value = "$devName (${connectedPeerIp ?: ""})"
+                if (!authSignal.isCompleted) authSignal.complete(true)
+                onNotificationUpdate("🔒 Connected to $devName")
+                onStateChanged()
+
+                fetchAndDownloadPendingTransfers()
+            }
+
+            "encrypted" -> {
+                if (!isAuthenticated) return
+                val enc = obj.get("payload")?.asString ?: return
+                val decrypted = crypto.decrypt(enc)
+                handleIncomingWsText(decrypted, authSignal, isDecrypted = true)
+            }
+
+            "clipboard", null -> {
+                if (!isAuthenticated || !isDecrypted) return
+                val content = obj.get("content")?.asString ?: return
+                val clipboardId = obj.get("clipboardId")?.asString ?: return
+                val source = obj.get("source")?.asString ?: "peer"
+                val senderId = obj.get("senderDeviceId")?.asString
+                val senderName = obj.get("senderName")?.asString
+                onClipboardPayload(clipboardId, source, senderId, senderName, content)
+            }
+
+            "files_available" -> {
+                if (isAuthenticated) fetchAndDownloadPendingTransfers()
+            }
+
+            "pong" -> Unit
+        }
+    }
+
+    private fun copyStream(input: InputStream, output: OutputStream, onBytes: (Long) -> Unit): Long {
+        val buffer = ByteArray(64 * 1024)
+        var total = 0L
+        while (true) {
+            val r = input.read(buffer)
+            if (r <= 0) break
+            output.write(buffer, 0, r)
+            total += r
+            onBytes(total)
+        }
+        return total
+    }
+
+    private fun copyStreamBounded(input: InputStream, output: OutputStream, expectedSize: Long, onBytes: (Long) -> Unit): Long {
+        val buffer = ByteArray(64 * 1024)
+        var total = 0L
+        while (true) {
+            val r = input.read(buffer)
+            if (r <= 0) break
+            total += r
+            if (total > FileTransferManager.MAX_TRANSFER_BYTES || (expectedSize > 0 && total > expectedSize)) {
+                throw IOException("Transfer exceeded expected size")
+            }
+            output.write(buffer, 0, r)
+            onBytes(total)
+        }
+        output.flush()
+        return total
+    }
+
+    private fun isLocalIp(ip: String): Boolean {
+        if (ip == "127.0.0.1" || ip == "::1") return true
+        return getLocalAddresses().any { it.hostAddress == ip }
+    }
+
+    private fun getLocalAddresses(): List<Inet4Address> {
+        val list = mutableListOf<Inet4Address>()
+        try {
+            val interfaces = NetworkInterface.getNetworkInterfaces() ?: return list
+            for (iface in interfaces) {
+                if (!iface.isUp || iface.isLoopback) continue
+                for (addr in iface.inetAddresses) {
+                    if (addr is Inet4Address) list.add(addr)
+                }
+            }
+        } catch (_: Exception) {}
+        return list
+    }
+
+    private fun getLocalSubnetIps(): List<String> {
+        val result = mutableListOf<String>()
+        for (addr in getLocalAddresses()) {
+            val bytes = addr.address
+            val prefix = "${bytes[0].toInt() and 0xFF}.${bytes[1].toInt() and 0xFF}.${bytes[2].toInt() and 0xFF}"
+            val selfHost = bytes[3].toInt() and 0xFF
+            for (h in 1..254) {
+                if (h != selfHost) result.add("$prefix.$h")
+            }
+        }
+        return result
+    }
+
+    private fun getSubnetBroadcastAddresses(): List<InetAddress> {
+        val list = mutableListOf<InetAddress>()
+        try {
+            val interfaces = NetworkInterface.getNetworkInterfaces() ?: return list
+            for (iface in interfaces) {
+                if (!iface.isUp || iface.isLoopback) continue
+                for (ifAddr in iface.interfaceAddresses) {
+                    val bcast = ifAddr.broadcast
+                    if (bcast is Inet4Address) list.add(bcast)
+                }
+            }
+        } catch (_: Exception) {}
+        return list
+    }
+}
