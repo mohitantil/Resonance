@@ -104,6 +104,9 @@ internal fun isTetherInterfaceName(name: String): Boolean {
     val lower = name.lowercase()
     return lower.startsWith("ap") ||
         lower.startsWith("wlan1") ||
+        lower.startsWith("wlan2") ||
+        lower.startsWith("softap") ||
+        lower.startsWith("sap") ||
         lower.startsWith("rndis") ||
         lower.startsWith("swlan") ||
         lower.startsWith("ncm")

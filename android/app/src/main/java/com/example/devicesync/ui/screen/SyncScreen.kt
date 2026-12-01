@@ -84,7 +84,7 @@ fun SyncScreen(viewModel: SyncViewModel) {
                             )
                             Text(
                                 text = "Multi-Device Seamless Sync",
-                                color = SyncColors.Overlay,
+                                color = SyncColors.Subtext,
                                 fontSize = 11.sp
                             )
                         }
@@ -95,7 +95,7 @@ fun SyncScreen(viewModel: SyncViewModel) {
                         Icon(
                             imageVector = Icons.Default.Settings,
                             contentDescription = "Settings",
-                            tint = SyncColors.Overlay
+                            tint = SyncColors.Subtext
                         )
                     }
                 },
@@ -135,13 +135,31 @@ fun SyncScreen(viewModel: SyncViewModel) {
             connectionRequest?.let { request ->
                 AlertDialog(
                     onDismissRequest = { request.onResult(false) },
-                    title = { Text("New Device Connection") },
-                    text = { Text("Allow connection from ${request.deviceName}?") },
+                    containerColor = SyncColors.Surface0,
+                    title = {
+                        Text(
+                            "New Device Connection",
+                            color = SyncColors.Text,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 16.sp
+                        )
+                    },
+                    text = {
+                        Text(
+                            "Allow connection from ${request.deviceName}?",
+                            color = SyncColors.Subtext,
+                            fontSize = 13.sp
+                        )
+                    },
                     confirmButton = {
-                        TextButton(onClick = { request.onResult(true) }) { Text("Approve") }
+                        TextButton(onClick = { request.onResult(true) }) {
+                            Text("Approve", color = SyncColors.Green, fontWeight = FontWeight.SemiBold)
+                        }
                     },
                     dismissButton = {
-                        TextButton(onClick = { request.onResult(false) }) { Text("Decline") }
+                        TextButton(onClick = { request.onResult(false) }) {
+                            Text("Decline", color = SyncColors.Red)
+                        }
                     }
                 )
             }
@@ -177,29 +195,42 @@ fun SyncScreen(viewModel: SyncViewModel) {
 
                 Spacer(modifier = Modifier.height(6.dp))
 
-                // ── Available Devices button (M3) ──
-                OutlinedButton(
-                    onClick = {
-                        showAvailableDevices = true
-                        viewModel.scanForDevices()
-                    },
+                // ── Available & Trusted Devices row ──
+                Row(
                     modifier = Modifier.fillMaxWidth(),
-                    shape = RoundedCornerShape(10.dp),
-                    colors = ButtonDefaults.outlinedButtonColors(contentColor = SyncColors.Green)
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    Text(text = "📡 Discover Available Devices", fontSize = 13.sp, fontWeight = FontWeight.Medium)
-                }
+                    OutlinedButton(
+                        onClick = {
+                            viewModel.clearConnectError()
+                            showAvailableDevices = true
+                            viewModel.scanForDevices()
+                        },
+                        modifier = Modifier.weight(1f),
+                        shape = RoundedCornerShape(10.dp),
+                        colors = ButtonDefaults.outlinedButtonColors(contentColor = SyncColors.Green)
+                    ) {
+                        Text(
+                            text = "📡 Discover",
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Medium,
+                            maxLines = 1
+                        )
+                    }
 
-                Spacer(modifier = Modifier.height(4.dp))
-
-                // ── Trusted Devices button ──
-                OutlinedButton(
-                    onClick = { showTrustedDevices = true },
-                    modifier = Modifier.fillMaxWidth(),
-                    shape = RoundedCornerShape(10.dp),
-                    colors = ButtonDefaults.outlinedButtonColors(contentColor = SyncColors.Mauve)
-                ) {
-                    Text(text = "🖥️ Trusted Devices  (${trustedDevices.size})", fontSize = 13.sp, fontWeight = FontWeight.Medium)
+                    OutlinedButton(
+                        onClick = { showTrustedDevices = true },
+                        modifier = Modifier.weight(1f),
+                        shape = RoundedCornerShape(10.dp),
+                        colors = ButtonDefaults.outlinedButtonColors(contentColor = SyncColors.Mauve)
+                    ) {
+                        Text(
+                            text = "🔐 Trusted (${trustedDevices.size})",
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Medium,
+                            maxLines = 1
+                        )
+                    }
                 }
 
                 Spacer(modifier = Modifier.height(10.dp))
@@ -266,11 +297,11 @@ fun SyncScreen(viewModel: SyncViewModel) {
         AlertDialog(
             onDismissRequest = { showTrustedDevices = false },
             containerColor = SyncColors.Surface0,
-            title = { Text("🖥️ Trusted Windows PCs", color = SyncColors.Text, fontWeight = FontWeight.Bold, fontSize = 16.sp) },
+            title = { Text("🔐 Trusted Devices", color = SyncColors.Text, fontWeight = FontWeight.Bold, fontSize = 16.sp) },
             text = {
                 Column {
                     if (trustedDevices.isEmpty()) {
-                        Text("No trusted devices yet. Approve a connection from Windows to add one.", color = SyncColors.Subtext, fontSize = 13.sp)
+                        Text("No trusted devices yet. Approve a phone or PC pairing request to add one.", color = SyncColors.Subtext, fontSize = 13.sp)
                     } else {
                         trustedDevices.forEach { device ->
                             Row(
@@ -280,13 +311,13 @@ fun SyncScreen(viewModel: SyncViewModel) {
                             ) {
                                 Column(modifier = Modifier.weight(1f)) {
                                     Text(device.deviceName, color = SyncColors.Text, fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
-                                    Text("ID: ${device.deviceId.take(8)}…", color = SyncColors.Overlay, fontSize = 10.sp)
+                                    Text("ID: ${device.deviceId.take(8)}…", color = SyncColors.Subtext, fontSize = 10.sp)
                                 }
                                 TextButton(onClick = { viewModel.revokeTrustedDevice(device.deviceId) }) {
                                     Text("Revoke", color = SyncColors.Red, fontSize = 12.sp)
                                 }
                             }
-                            HorizontalDivider(color = SyncColors.Surface0)
+                            HorizontalDivider(color = SyncColors.Surface1)
                         }
                     }
                 }
@@ -299,8 +330,14 @@ fun SyncScreen(viewModel: SyncViewModel) {
 
     // ── Available Devices picker (M3) ──
     if (showAvailableDevices) {
+        val isConnecting = viewModel.connectingPeerIp != null
         AlertDialog(
-            onDismissRequest = { showAvailableDevices = false },
+            onDismissRequest = {
+                if (!isConnecting) {
+                    viewModel.clearConnectError()
+                    showAvailableDevices = false
+                }
+            },
             containerColor = SyncColors.Surface0,
             title = { Text("📡 Available Devices", color = SyncColors.Text, fontWeight = FontWeight.Bold, fontSize = 16.sp) },
             text = {
@@ -316,6 +353,7 @@ fun SyncScreen(viewModel: SyncViewModel) {
                     } else {
                         viewModel.discoveredDevices.forEach { device ->
                             val icon = if (device.platform == "windows") "💻" else "📱"
+                            val rowConnecting = viewModel.connectingPeerIp == device.ip
                             Row(
                                 modifier = Modifier.fillMaxWidth().padding(vertical = 6.dp),
                                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -323,28 +361,70 @@ fun SyncScreen(viewModel: SyncViewModel) {
                             ) {
                                 Column(modifier = Modifier.weight(1f)) {
                                     Text("$icon ${device.name}", color = SyncColors.Text, fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
-                                    Text(device.ip, color = SyncColors.Overlay, fontSize = 10.sp)
+                                    Text(device.ip, color = SyncColors.Subtext, fontSize = 10.sp)
                                 }
-                                TextButton(onClick = {
-                                    viewModel.connectToDiscoveredDevice(device) { ok ->
-                                        if (ok) showAvailableDevices = false
+                                if (rowConnecting) {
+                                    CircularProgressIndicator(
+                                        modifier = Modifier.size(18.dp).padding(end = 4.dp),
+                                        color = SyncColors.Green,
+                                        strokeWidth = 2.dp
+                                    )
+                                } else {
+                                    TextButton(
+                                        enabled = !isConnecting,
+                                        onClick = {
+                                            viewModel.connectToDiscoveredDevice(device) { ok ->
+                                                if (ok) showAvailableDevices = false
+                                            }
+                                        }
+                                    ) {
+                                        Text(
+                                            "Connect",
+                                            color = if (isConnecting) SyncColors.Overlay else SyncColors.Green,
+                                            fontWeight = FontWeight.SemiBold,
+                                            fontSize = 12.sp
+                                        )
                                     }
-                                }) {
-                                    Text("Connect", color = SyncColors.Green, fontWeight = FontWeight.SemiBold, fontSize = 12.sp)
                                 }
                             }
                             HorizontalDivider(color = SyncColors.Surface1)
                         }
                     }
+
+                    if (isConnecting) {
+                        Spacer(Modifier.height(10.dp))
+                        Text(
+                            "Connecting to ${viewModel.connectingPeerIp}… Approve pairing on the other device if prompted.",
+                            color = SyncColors.Mauve,
+                            fontSize = 11.sp
+                        )
+                    }
+
+                    viewModel.connectError?.let { err ->
+                        Spacer(Modifier.height(10.dp))
+                        Text(err, color = SyncColors.Red, fontSize = 12.sp)
+                    }
                 }
             },
             confirmButton = {
-                TextButton(onClick = { viewModel.scanForDevices() }, enabled = !viewModel.isScanning) {
-                    Text("🔄 Rescan", color = SyncColors.Blue)
+                TextButton(
+                    onClick = {
+                        viewModel.clearConnectError()
+                        viewModel.scanForDevices()
+                    },
+                    enabled = !viewModel.isScanning && !isConnecting
+                ) {
+                    Text("🔄 Rescan", color = if (!viewModel.isScanning && !isConnecting) SyncColors.Blue else SyncColors.Overlay)
                 }
             },
             dismissButton = {
-                TextButton(onClick = { showAvailableDevices = false }) { Text("Close", color = SyncColors.Mauve) }
+                TextButton(
+                    enabled = !isConnecting,
+                    onClick = {
+                        viewModel.clearConnectError()
+                        showAvailableDevices = false
+                    }
+                ) { Text("Close", color = SyncColors.Mauve) }
             }
         )
     }

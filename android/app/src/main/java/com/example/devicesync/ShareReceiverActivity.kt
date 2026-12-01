@@ -163,9 +163,9 @@ fun ShareReceiverScreen(
             Spacer(modifier = Modifier.height(16.dp))
 
             Text(
-                text = if (result.isSuccess) "Connected PC will automatically download this file" else "Please try again",
+                text = if (result.isSuccess) "Connected peer will receive this file" else "Please try again",
                 style = MaterialTheme.typography.bodySmall,
-                color = SyncColors.Overlay
+                color = SyncColors.Subtext
             )
 
             Spacer(modifier = Modifier.height(28.dp))

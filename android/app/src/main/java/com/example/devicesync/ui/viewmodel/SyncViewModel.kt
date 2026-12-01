@@ -85,6 +85,12 @@ class SyncViewModel(application: Application) : AndroidViewModel(application) {
     var isScanning by mutableStateOf(false)
         private set
 
+    var connectingPeerIp by mutableStateOf<String?>(null)
+        private set
+
+    var connectError by mutableStateOf<String?>(null)
+        private set
+
     /** Active tab index: 0 = Clipboard, 1 = File Transfers */
     var selectedTabIndex by mutableIntStateOf(0)
         private set
@@ -129,7 +135,10 @@ class SyncViewModel(application: Application) : AndroidViewModel(application) {
 
         viewModelScope.launch {
             sendToWindows(text)
-            showStatus("Sent: ${text.take(30)}...")
+            showStatus(
+                if (SyncForegroundService.connectedClientsCount > 0) "Sent: ${text.take(30)}..."
+                else "Saved locally (no peer connected)"
+            )
         }
     }
 
@@ -154,7 +163,10 @@ class SyncViewModel(application: Application) : AndroidViewModel(application) {
         val text = pasteText
         viewModelScope.launch {
             sendToWindows(text)
-            showStatus("Sent ✓")
+            showStatus(
+                if (SyncForegroundService.connectedClientsCount > 0) "Sent ✓"
+                else "Saved locally (no peer connected)"
+            )
             pasteText = ""
         }
     }
@@ -232,6 +244,7 @@ class SyncViewModel(application: Application) : AndroidViewModel(application) {
     fun scanForDevices() {
         if (isScanning) return
         isScanning = true
+        connectError = null
         discoveredDevices = emptyList()
         viewModelScope.launch {
             val found = SyncForegroundService.discoverPeers()
@@ -240,11 +253,25 @@ class SyncViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun clearConnectError() {
+        connectError = null
+    }
+
     fun connectToDiscoveredDevice(device: DiscoveredDevice, onResult: (Boolean) -> Unit = {}) {
+        if (connectingPeerIp != null) return
+        connectingPeerIp = device.ip
+        connectError = null
         viewModelScope.launch {
             showStatus("Connecting to ${device.name}...")
             val ok = SyncForegroundService.connectToPeer(device.ip)
-            showStatus(if (ok) "Connected to ${device.name} ✓" else "Could not connect to ${device.name}")
+            connectingPeerIp = null
+            if (ok) {
+                showStatus("Connected to ${device.name} ✓")
+            } else {
+                val reason = SyncForegroundService.lastPeerConnectError ?: "Could not connect to ${device.name}"
+                connectError = reason
+                showStatus(reason)
+            }
             onResult(ok)
         }
     }

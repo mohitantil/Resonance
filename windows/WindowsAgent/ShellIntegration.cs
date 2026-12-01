@@ -2,6 +2,7 @@ using System;
 using System.Diagnostics;
 using System.IO;
 using System.IO.Pipes;
+using System.Reflection;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
@@ -15,40 +16,62 @@ namespace WindowsAgent
     {
         public const string PipeName = "DeviceSyncWindowsAgentPipe";
         public const string MutexName = "DeviceSyncWindowsAgentMutex";
+        private const string ShortcutFileName = "Send via DeviceSync.lnk";
+        private const string LegacyShortcutFileName = "Send to Android (DeviceSync).lnk";
+
+        private static string GetSendToFolder() => Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
+            "Microsoft", "Windows", "SendTo");
 
         /// <summary>
         /// Registers a shortcut in the user's SendTo folder (%APPDATA%\Microsoft\Windows\SendTo).
-        /// Right-clicking any file in Windows File Explorer -> Send to -> "Send to Android (DeviceSync)"
-        /// will pass the files to this application.
+        /// Supports both direct WindowsAgent.exe and portable dotnet.exe + WindowsAgent.dll (WDAC-safe).
         /// </summary>
         public static bool RegisterSendToShortcut()
         {
             try
             {
-                var sendToPath = Path.Combine(
-                    Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
-                    "Microsoft", "Windows", "SendTo");
-
+                var sendToPath = GetSendToFolder();
                 Directory.CreateDirectory(sendToPath);
-                var shortcutLocation = Path.Combine(sendToPath, "Send to Android (DeviceSync).lnk");
+                var shortcutLocation = Path.Combine(sendToPath, ShortcutFileName);
+                var legacyLocation = Path.Combine(sendToPath, LegacyShortcutFileName);
 
                 var currentExe = Process.GetCurrentProcess().MainModule?.FileName;
-                if (string.IsNullOrEmpty(currentExe) || !File.Exists(currentExe))
+                var entryDll = Assembly.GetEntryAssembly()?.Location;
+                string targetPath;
+                string arguments = "";
+                string workingDir;
+
+                if (!string.IsNullOrEmpty(currentExe) &&
+                    Path.GetFileNameWithoutExtension(currentExe).Equals("dotnet", StringComparison.OrdinalIgnoreCase) &&
+                    !string.IsNullOrEmpty(entryDll) &&
+                    File.Exists(entryDll))
                 {
-                    // Fallback to BaseDirectory executable
-                    currentExe = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "WindowsAgent.exe");
+                    targetPath = currentExe;
+                    arguments = $"\"{entryDll}\"";
+                    workingDir = Path.GetDirectoryName(entryDll) ?? AppDomain.CurrentDomain.BaseDirectory;
+                }
+                else
+                {
+                    targetPath = (!string.IsNullOrEmpty(currentExe) && File.Exists(currentExe))
+                        ? currentExe
+                        : Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "WindowsAgent.exe");
+                    workingDir = Path.GetDirectoryName(targetPath) ?? AppDomain.CurrentDomain.BaseDirectory;
                 }
 
-                var currentDir = Path.GetDirectoryName(currentExe) ?? AppDomain.CurrentDomain.BaseDirectory;
-
+                var iconPath = Path.Combine(workingDir, "app.ico");
                 var escShortcut = shortcutLocation.Replace("'", "''");
-                var escExe = currentExe.Replace("'", "''");
-                var escDir = currentDir.Replace("'", "''");
+                var escTarget = targetPath.Replace("'", "''");
+                var escArgs = arguments.Replace("'", "''");
+                var escDir = workingDir.Replace("'", "''");
+                var iconLine = File.Exists(iconPath) ? $"$s.IconLocation = '{iconPath.Replace("'", "''")}'; " : "";
 
                 var psCommand = $"$s = (New-Object -ComObject WScript.Shell).CreateShortcut('{escShortcut}'); " +
-                                $"$s.TargetPath = '{escExe}'; " +
+                                $"$s.TargetPath = '{escTarget}'; " +
+                                $"$s.Arguments = '{escArgs}'; " +
                                 $"$s.WorkingDirectory = '{escDir}'; " +
-                                $"$s.Description = 'Send files to Android via DeviceSync'; " +
+                                iconLine +
+                                $"$s.Description = 'Send files via DeviceSync'; " +
                                 $"$s.Save()";
 
                 var psi = new ProcessStartInfo
@@ -61,6 +84,11 @@ namespace WindowsAgent
 
                 using var process = Process.Start(psi);
                 process?.WaitForExit(3000);
+
+                if (File.Exists(shortcutLocation) && File.Exists(legacyLocation))
+                {
+                    try { File.Delete(legacyLocation); } catch { }
+                }
                 return File.Exists(shortcutLocation);
             }
             catch (Exception ex)
@@ -71,20 +99,14 @@ namespace WindowsAgent
         }
 
         /// <summary>
-        /// Check if the SendTo shortcut is already registered.
+        /// Checks whether the SendTo shortcut is registered and points to valid target/arguments.
         /// </summary>
         public static bool IsSendToRegistered()
         {
-            var sendToPath = Path.Combine(
-                Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
-                "Microsoft", "Windows", "SendTo");
-            var shortcutLocation = Path.Combine(sendToPath, "Send to Android (DeviceSync).lnk");
-            return File.Exists(shortcutLocation);
+            var sendToPath = GetSendToFolder();
+            return File.Exists(Path.Combine(sendToPath, ShortcutFileName));
         }
 
-        /// <summary>
-        /// Starts the background Named Pipe listener for receiving file paths from secondary instances.
-        /// </summary>
         public static void StartIpcServer(Action<string[]> onFilesReceived, CancellationToken ct)
         {
             Task.Run(async () =>
@@ -124,16 +146,12 @@ namespace WindowsAgent
             }, ct);
         }
 
-        /// <summary>
-        /// Sends file arguments to the already-running primary instance via Named Pipe.
-        /// Returns true if sent successfully.
-        /// </summary>
         public static bool SendToPrimaryInstance(string[] args)
         {
             try
             {
                 using var pipeClient = new NamedPipeClientStream(".", PipeName, PipeDirection.Out);
-                pipeClient.Connect(1500); // Wait up to 1.5s for primary instance
+                pipeClient.Connect(1500);
 
                 using var writer = new StreamWriter(pipeClient, Encoding.UTF8);
                 foreach (var arg in args)

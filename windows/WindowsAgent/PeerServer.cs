@@ -440,7 +440,7 @@ namespace WindowsAgent
             {
                 _sessions.TryRemove(session.SessionId, out _);
                 session.Crypto.Reset();
-                if (_sessions.IsEmpty)
+                if (ConnectedClientsCount == 0)
                 {
                     foreach (var kv in _stagedTransfers.ToArray())
                     {
@@ -848,11 +848,39 @@ namespace WindowsAgent
 
         private static bool IsHotspotIp(string ip)
         {
-            return ip.StartsWith("192.168.43.", StringComparison.Ordinal) ||
-                   ip.StartsWith("192.168.49.", StringComparison.Ordinal) ||
-                   ip.StartsWith("192.168.137.", StringComparison.Ordinal) ||
-                   ip.StartsWith("172.20.10.", StringComparison.Ordinal) ||
-                   ip.StartsWith("10.0.0.", StringComparison.Ordinal);
+            if (ip.StartsWith("192.168.43.", StringComparison.Ordinal) ||
+                ip.StartsWith("192.168.49.", StringComparison.Ordinal) ||
+                ip.StartsWith("192.168.137.", StringComparison.Ordinal) ||
+                ip.StartsWith("172.20.10.", StringComparison.Ordinal) ||
+                ip.StartsWith("10.0.0.", StringComparison.Ordinal))
+            {
+                return true;
+            }
+
+            try
+            {
+                foreach (var iface in System.Net.NetworkInformation.NetworkInterface.GetAllNetworkInterfaces())
+                {
+                    if (iface.OperationalStatus != System.Net.NetworkInformation.OperationalStatus.Up) continue;
+                    var desc = iface.Description;
+                    var name = iface.Name;
+                    bool isVirtualAp = desc.Contains("Wi-Fi Direct Virtual Adapter", StringComparison.OrdinalIgnoreCase) ||
+                                       name.StartsWith("Local Area Connection*", StringComparison.OrdinalIgnoreCase);
+                    if (!isVirtualAp) continue;
+
+                    foreach (var ua in iface.GetIPProperties().UnicastAddresses)
+                    {
+                        if (ua.Address.AddressFamily != AddressFamily.InterNetwork) continue;
+                        var host = ua.Address.ToString();
+                        var dot = host.LastIndexOf('.');
+                        if (dot > 0 && ip.StartsWith(host[..(dot + 1)], StringComparison.Ordinal))
+                            return true;
+                    }
+                }
+            }
+            catch { }
+
+            return false;
         }
 
         // ─── Minimal HTTP/1.1 Framing Helpers ───────────────────────────────
@@ -1048,7 +1076,12 @@ namespace WindowsAgent
                     var semi = line.IndexOf(';');
                     var hex = (semi >= 0 ? line[..semi] : line).Trim();
                     _chunkRemaining = Convert.ToInt64(hex, 16);
-                    if (_chunkRemaining == 0) { _eof = true; return 0; }
+                    if (_chunkRemaining == 0)
+                    {
+                        await ConsumeCrlfAsync(ct);
+                        _eof = true;
+                        return 0;
+                    }
                 }
                 int toRead = (int)Math.Min(buffer.Length, _chunkRemaining);
                 int r = await _inner.ReadAsync(buffer[..toRead], ct);

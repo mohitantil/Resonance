@@ -108,7 +108,7 @@
                 </Border>
                 <StackPanel>
                     <TextBlock Text="DeviceSync" FontSize="20" FontWeight="Bold" Foreground="#CDD6F4"/>
-                    <TextBlock Text="Multi-Device Seamless Sync" FontSize="11" Foreground="#6C7086"/>
+                    <TextBlock Text="Multi-Device Seamless Sync" FontSize="11" Foreground="#9399B2"/>
                 </StackPanel>
             </StackPanel>
             <Button x:Name="SettingsBtn" Content="⚙" HorizontalAlignment="Right" VerticalAlignment="Center"
@@ -126,11 +126,11 @@
                                    FontSize="13" FontWeight="SemiBold" Foreground="#BAC2DE" VerticalAlignment="Center"/>
                     </StackPanel>
                     <TextBlock x:Name="DetailText" Text="Connect to hotspot or same Wi-Fi to begin"
-                               FontSize="11" Foreground="#6C7086" Margin="18,3,0,0"/>
+                               FontSize="11" Foreground="#9399B2" Margin="18,3,0,0"/>
                     <StackPanel Orientation="Horizontal" Margin="18,6,0,0">
                         <TextBlock x:Name="EncryptionStatusIcon" Text="🔓" FontSize="11" VerticalAlignment="Center" Margin="0,0,6,0"/>
                         <TextBlock x:Name="EncryptionStatusText" Text="Not connected"
-                                   FontSize="11" Foreground="#6C7086" VerticalAlignment="Center"/>
+                                   FontSize="11" Foreground="#9399B2" VerticalAlignment="Center"/>
                     </StackPanel>
                 </StackPanel>
                 <Button x:Name="DisconnectButton" Content="Disconnect" Click="DisconnectButton_Click"
@@ -376,7 +376,7 @@
         <!-- Footer -->
         <StackPanel Grid.Row="5" Orientation="Horizontal" HorizontalAlignment="Center" Margin="0,8,0,0">
             <TextBlock x:Name="FooterText" Text="Listening &amp; scanning on port 7777..."
-                       FontSize="10" Foreground="#585B70" VerticalAlignment="Center"/>
+                       FontSize="10" Foreground="#7F849C" VerticalAlignment="Center"/>
             <TextBlock Text=" · " FontSize="10" Foreground="#45475A" VerticalAlignment="Center"/>
             <Button x:Name="AvailableDevicesButton" Content="📡 Discover" Click="DiscoverButton_Click"
                     Background="Transparent" BorderThickness="0" Foreground="#A6E3A1" FontSize="10"

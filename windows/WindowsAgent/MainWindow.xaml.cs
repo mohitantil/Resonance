@@ -24,11 +24,13 @@ public partial class MainWindow : Window
 
     private PeerApprovalRequest? _pendingApproval;
 
-    private static readonly SolidColorBrush BrushGreen  = CreateFrozenBrush(0xA6, 0xE3, 0xA1);
-    private static readonly SolidColorBrush BrushYellow = CreateFrozenBrush(0xF9, 0xE2, 0xAF);
-    private static readonly SolidColorBrush BrushRed    = CreateFrozenBrush(0xF3, 0x8B, 0xA8);
-    private static readonly SolidColorBrush BrushBlue   = CreateFrozenBrush(0x89, 0xB4, 0xFA);
-    private static readonly SolidColorBrush BrushMuted  = CreateFrozenBrush(0x6C, 0x70, 0x86);
+    private static readonly SolidColorBrush BrushGreen       = CreateFrozenBrush(0xA6, 0xE3, 0xA1);
+    private static readonly SolidColorBrush BrushYellow      = CreateFrozenBrush(0xF9, 0xE2, 0xAF);
+    private static readonly SolidColorBrush BrushRed         = CreateFrozenBrush(0xF3, 0x8B, 0xA8);
+    private static readonly SolidColorBrush BrushBlue        = CreateFrozenBrush(0x89, 0xB4, 0xFA);
+    private static readonly SolidColorBrush BrushMuted       = CreateFrozenBrush(0xA6, 0xAD, 0xC8);
+    private static readonly SolidColorBrush BrushTabActive   = CreateFrozenBrush(0x45, 0x47, 0x5A);
+    private static readonly SolidColorBrush BrushTabInactive = CreateFrozenBrush(0x31, 0x32, 0x44);
 
     private static SolidColorBrush CreateFrozenBrush(byte r, byte g, byte b)
     {
@@ -165,16 +167,16 @@ public partial class MainWindow : Window
     {
         ClipboardView.Visibility = Visibility.Visible;
         TransfersView.Visibility = Visibility.Collapsed;
-        TabClipboardBtn.Background = CreateFrozenBrush(0x45, 0x47, 0x5A);
-        TabTransfersBtn.Background = CreateFrozenBrush(0x31, 0x32, 0x44);
+        TabClipboardBtn.Background = BrushTabActive;
+        TabTransfersBtn.Background = BrushTabInactive;
     }
 
     private void OnTabTransfersClicked(object sender, RoutedEventArgs e)
     {
         ClipboardView.Visibility = Visibility.Collapsed;
         TransfersView.Visibility = Visibility.Visible;
-        TabTransfersBtn.Background = CreateFrozenBrush(0x45, 0x47, 0x5A);
-        TabClipboardBtn.Background = CreateFrozenBrush(0x31, 0x32, 0x44);
+        TabTransfersBtn.Background = BrushTabActive;
+        TabClipboardBtn.Background = BrushTabInactive;
         RefreshTransfers();
     }
 
@@ -213,7 +215,7 @@ public partial class MainWindow : Window
             SendToMenuBtn.Content = "✓ Added to Right-Click";
             SendToMenuBtn.IsEnabled = false;
             MessageBox.Show(
-                "You can now right-click any file in Windows File Explorer -> 'Send to' -> 'Send to Android (DeviceSync)' to beam it instantly!",
+                "You can now right-click any file in Windows File Explorer -> 'Send to' -> 'Send via DeviceSync' to beam it instantly!",
                 "DeviceSync Integration", MessageBoxButton.OK, MessageBoxImage.Information);
         }
     }

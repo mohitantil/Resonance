@@ -93,6 +93,8 @@ class PeerClientManager(
         private set
     @Volatile var wasRejectedByPeer: Boolean = false
         private set
+    @Volatile var lastConnectError: String? = null
+        private set
 
     private val _connectedPeerLabel = MutableStateFlow<String?>(null)
     val connectedPeerLabel: StateFlow<String?> = _connectedPeerLabel.asStateFlow()
@@ -123,28 +125,27 @@ class PeerClientManager(
             val platform = obj.get("platform")?.asString ?: "unknown"
             val netMode = obj.get("networkMode")?.asString ?: ""
             DiscoveredDevice(ip = ip, name = name, platform = platform, deviceId = devId, isHotspot = netMode == "HOTSPOT_DIRECT")
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            Log.d(TAG, "probePeerHello($ip) failed: ${e.javaClass.simpleName}: ${e.message}")
             null
         } finally {
             conn?.disconnect()
         }
     }
 
-    suspend fun discoverPeers(): List<DiscoveredDevice> = withContext(Dispatchers.IO) {
-        val discovered = ConcurrentHashMap<String, DiscoveredDevice>()
+    suspend fun discoverViaUdpQuick(timeoutMs: Int = 800): List<DiscoveredDevice> = withContext(Dispatchers.IO) {
+        val found = ConcurrentHashMap<String, DiscoveredDevice>()
         val myId = StoragePreferences.getOrCreateDeviceId(context)
-
-        // 1. UDP Broadcast ping on port 7777
         var udpSock: DatagramSocket? = null
         try {
-            udpSock = DatagramSocket().apply { broadcast = true; soTimeout = 1000 }
+            udpSock = DatagramSocket().apply { broadcast = true; soTimeout = timeoutMs }
             val ping = "{\"type\":\"devicesync_ping\"}".toByteArray(Charsets.UTF_8)
             udpSock.send(DatagramPacket(ping, ping.size, InetAddress.getByName("255.255.255.255"), PORT))
             getSubnetBroadcastAddresses().forEach { bcast ->
                 try { udpSock.send(DatagramPacket(ping, ping.size, bcast, PORT)) } catch (_: Exception) {}
             }
             val buf = ByteArray(1024)
-            val deadline = System.currentTimeMillis() + 1100L
+            val deadline = System.currentTimeMillis() + timeoutMs
             while (System.currentTimeMillis() < deadline) {
                 try {
                     val pkt = DatagramPacket(buf, buf.size)
@@ -158,7 +159,7 @@ class PeerClientManager(
                         if (devId.isNotEmpty() && devId == myId) continue
                         val name = obj?.get("device")?.asString ?: ip
                         val platform = obj?.get("platform")?.asString ?: "unknown"
-                        discovered[ip] = DiscoveredDevice(ip = ip, name = name, platform = platform, deviceId = devId)
+                        found[ip] = DiscoveredDevice(ip = ip, name = name, platform = platform, deviceId = devId)
                     }
                 } catch (_: Exception) {
                     break
@@ -168,6 +169,17 @@ class PeerClientManager(
             Log.d(TAG, "UDP scan exception: ${e.message}")
         } finally {
             try { udpSock?.close() } catch (_: Exception) {}
+        }
+        found.values.toList()
+    }
+
+    suspend fun discoverPeers(): List<DiscoveredDevice> = withContext(Dispatchers.IO) {
+        val discovered = ConcurrentHashMap<String, DiscoveredDevice>()
+        val myId = StoragePreferences.getOrCreateDeviceId(context)
+
+        // 1. UDP Broadcast ping on port 7777 (shared helper)
+        for (peer in discoverViaUdpQuick(timeoutMs = 1100)) {
+            discovered[peer.ip] = peer
         }
 
         // 2. Probe gateway / hotspot / saved peers directly in case UDP broadcast is blocked on AP isolation
@@ -194,15 +206,25 @@ class PeerClientManager(
     }
 
     suspend fun connectToPeer(ip: String, manual: Boolean = true): Boolean {
-        if (ip.isBlank() || isLocalIp(ip)) return false
+        lastConnectError = null
+        if (ip.isBlank() || isLocalIp(ip)) {
+            lastConnectError = "Invalid peer IP"
+            return false
+        }
         if (manual) {
             manuallyDisconnected = false
             wasRejectedByPeer = false
         }
 
-        val peerMeta = probePeerHello(ip, timeoutMs = 1500) ?: return false
+        val peerMeta = probePeerHello(ip, timeoutMs = 1500) ?: run {
+            lastConnectError = "Peer unreachable at $ip:$PORT"
+            return false
+        }
         val myId = StoragePreferences.getOrCreateDeviceId(context)
-        if (peerMeta.deviceId.isNotEmpty() && peerMeta.deviceId == myId) return false
+        if (peerMeta.deviceId.isNotEmpty() && peerMeta.deviceId == myId) {
+            lastConnectError = "Cannot connect to this same device"
+            return false
+        }
 
         disconnectInternal(manual = false)
 
@@ -250,9 +272,12 @@ class PeerClientManager(
                 onTextMessage = { raw ->
                     handleIncomingWsText(raw, authSignal)
                 },
-                onClosed = { code, _ ->
+                onClosed = { code, reason ->
                     if (code == 1008) {
                         wasRejectedByPeer = true
+                        lastConnectError = "Connection declined on peer"
+                    } else if (!authSignal.isCompleted) {
+                        lastConnectError = reason.ifBlank { "WebSocket closed ($code)" }
                     }
                     if (!authSignal.isCompleted) authSignal.complete(false)
                     cleanupAfterSocketClose()
@@ -260,7 +285,9 @@ class PeerClientManager(
             )
         }
 
-        return kotlinx.coroutines.withTimeoutOrNull(65_000L) { authSignal.await() } ?: false
+        val ok = kotlinx.coroutines.withTimeoutOrNull(65_000L) { authSignal.await() }
+        if (ok == null) lastConnectError = "Timed out waiting for peer approval"
+        return ok == true
     }
 
     fun resetRejection() {

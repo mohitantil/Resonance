@@ -80,7 +80,7 @@ fun ConnectionStatusCard(
                 Text(
                     text = if (isConnected) (connectedPeerLabel ?: "$connectedClients peer(s) connected via WebSocket")
                     else "Connect hotspot / same Wi-Fi, or Discover devices below",
-                    color = SyncColors.Overlay,
+                    color = SyncColors.Subtext,
                     fontSize = 12.sp,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis

@@ -38,6 +38,7 @@ public static class Program
             await RunTestAsync("6. PeerServer RevokeAndDisconnectDeviceAsync closes WS 1008 & wipes trust", () => TestPeerServerRevocationAsync(tempDir));
             await RunTestAsync("7. PeerServer 4 MB large encrypted upload + ping/pong keepalive heartbeat", () => TestLarge4MbAndHeartbeatAsync(tempDir));
             await RunTestAsync("8. Outbound ClipboardSyncEngine + FileUploader.UploadSingleFileAsync vs PeerServer E2E", () => TestOutboundClipboardAndUploaderVsPeerServerAsync(tempDir));
+            await RunTestAsync("9. PeerServer multi-client refcount, plaintext clipboard rejection, /hello & 404 routes", () => TestPeerServerMultiClientAndSecurityRoutesAsync(tempDir));
         }
         finally
         {
@@ -530,6 +531,81 @@ public static class Program
         finally
         {
             await clientEngine.DisconnectAsync();
+            server.Stop();
+        }
+    }
+
+    private static async Task TestPeerServerMultiClientAndSecurityRoutesAsync(string tempDir)
+    {
+        var db = new ClipboardDatabase(Path.Combine(tempDir, $"mc_db_{Guid.NewGuid():N}.db"));
+        var engine = new ClipboardSyncEngine(db);
+        int port = GetFreeTcpPort();
+        var server = new PeerServer(db, App.StorageSettings, engine, port);
+        db.AddTrustedDevice("peer-mc-1", "PhoneA", "android");
+        db.AddTrustedDevice("peer-mc-2", "PhoneB", "android");
+        server.Start();
+
+        try
+        {
+            using var http = new HttpClient();
+
+            // 1. /hello JSON contract + unknown route 404
+            var helloResp = await http.GetAsync($"http://127.0.0.1:{port}/hello");
+            Assert(helloResp.StatusCode == HttpStatusCode.OK, $"/hello expected 200, got {helloResp.StatusCode}");
+            var helloObj = JObject.Parse(await helloResp.Content.ReadAsStringAsync());
+            Assert(helloObj["status"]?.ToString() == "ok", "/hello status != ok");
+            Assert(helloObj["platform"]?.ToString() == "windows", "/hello platform != windows");
+            Assert(helloObj["deviceId"]?.ToString() == App.StorageSettings.DeviceId, "/hello deviceId mismatch");
+
+            var notFoundResp = await http.GetAsync($"http://127.0.0.1:{port}/nonexistent-route");
+            Assert(notFoundResp.StatusCode == HttpStatusCode.NotFound, $"Unknown route expected 404, got {notFoundResp.StatusCode}");
+
+            // 2. Two simultaneous peers + plaintext clipboard injection rejection
+            using var ws1 = new ClientWebSocket();
+            using var ws2 = new ClientWebSocket();
+            await ws1.ConnectAsync(new Uri($"ws://127.0.0.1:{port}/sync"), CancellationToken.None);
+            await ws2.ConnectAsync(new Uri($"ws://127.0.0.1:{port}/sync"), CancellationToken.None);
+
+            var c1 = new SessionCrypto(); c1.GenerateKeyPair();
+            var c2 = new SessionCrypto(); c2.GenerateKeyPair();
+            await SendWsTextAsync(ws1, JsonConvert.SerializeObject(new { type = "key_exchange", pubKey = c1.GetPublicKeyBase64(), deviceId = "peer-mc-1", deviceName = "PhoneA", platform = "android" }));
+            c1.DeriveSharedSecret(JObject.Parse(await RecvWsTextAsync(ws1))["pubKey"]!.ToString());
+            await SendWsTextAsync(ws2, JsonConvert.SerializeObject(new { type = "key_exchange", pubKey = c2.GetPublicKeyBase64(), deviceId = "peer-mc-2", deviceName = "PhoneB", platform = "android" }));
+            _ = await RecvWsTextAsync(ws2);
+
+            Assert(server.ConnectedClientsCount == 2, $"Expected 2 connected peers, got {server.ConnectedClientsCount}");
+
+            // Unencrypted clipboard payload MUST be ignored even on an authenticated WebSocket
+            await SendWsTextAsync(ws1, JsonConvert.SerializeObject(new { type = "clipboard", clipboardId = "inj-plain-1", content = "UnencryptedAttack", timestamp = 123L }));
+            await Task.Delay(120);
+            Assert(!db.ExistsById("inj-plain-1"), "Plaintext clipboard payload was accepted over /sync!");
+
+            // Encrypted clipboard payload MUST be accepted
+            var validInner = JsonConvert.SerializeObject(new { type = "clipboard", clipboardId = "enc-valid-1", content = "EncryptedOK", timestamp = 124L });
+            await SendWsTextAsync(ws1, JsonConvert.SerializeObject(new { type = "encrypted", payload = c1.Encrypt(validInner) }));
+            var deadline = DateTime.UtcNow.AddSeconds(2);
+            while (!db.ExistsById("enc-valid-1") && DateTime.UtcNow < deadline)
+                await Task.Delay(30);
+            Assert(db.ExistsById("enc-valid-1"), "Valid encrypted clipboard payload was not persisted");
+
+            // 3. Staged transfer survives disconnect of 1st client while 2nd remains connected, fails only when last disconnects
+            var srcFile = Path.Combine(tempDir, "multi_client.bin");
+            await File.WriteAllBytesAsync(srcFile, RandomNumberGenerator.GetBytes(1024));
+            var qItem = new TransferQueueItem { FileName = "multi_client.bin", FilePath = srcFile, Direction = "Upload", TotalBytes = 1024 };
+            var serveTask = server.ServeUploadAsync(qItem, null, CancellationToken.None);
+
+            await ws1.CloseAsync(WebSocketCloseStatus.NormalClosure, "drop-1", CancellationToken.None);
+            await Task.Delay(200);
+            Assert(server.ConnectedClientsCount == 1, $"Expected ConnectedClientsCount=1 after ws1 close, got {server.ConnectedClientsCount}");
+            Assert(!serveTask.IsCompleted, "Staged transfer aborted prematurely while peer-mc-2 was still connected");
+
+            await ws2.CloseAsync(WebSocketCloseStatus.NormalClosure, "drop-2", CancellationToken.None);
+            var finished = await Task.WhenAny(serveTask, Task.Delay(3000));
+            Assert(finished == serveTask && !await serveTask, "ServeUploadAsync did not cancel when final client disconnected");
+            Assert(server.ConnectedClientsCount == 0, "Expected ConnectedClientsCount=0 after all clients closed");
+        }
+        finally
+        {
             server.Stop();
         }
     }

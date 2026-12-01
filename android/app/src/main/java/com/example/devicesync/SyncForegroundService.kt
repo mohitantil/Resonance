@@ -157,6 +157,9 @@ class SyncForegroundService : Service() {
 
         suspend fun connectToPeer(ip: String): Boolean = peerClientManager?.connectToPeer(ip, manual = true) ?: false
 
+        val lastPeerConnectError: String?
+            get() = peerClientManager?.lastConnectError
+
         suspend fun manualDisconnect() {
             peerClientManager?.disconnect(manual = true)
             _connectedClients.entries.toList().forEach { (id, sess) ->
@@ -237,29 +240,16 @@ class SyncForegroundService : Service() {
         }
 
         fun isLocalHotspotInterfaceActive(): Boolean {
-
             return try {
-
                 val interfaces = NetworkInterface.getNetworkInterfaces()?.toList().orEmpty()
-
                 interfaces.any { iface ->
-
-                    val name = iface.name.lowercase()
-
-                    val isTetherIface = name.startsWith("ap") || name.startsWith("wlan1") ||
-
-                        name.startsWith("rndis") || name.startsWith("swlan") || name.startsWith("ncm")
-
-                    isTetherIface && iface.isUp && iface.interfaceAddresses.any { it.address.hostAddress != null }
-
+                    isTetherInterfaceName(iface.name) &&
+                        iface.isUp &&
+                        iface.interfaceAddresses.any { (it.address as? java.net.Inet4Address)?.hostAddress != null }
                 }
-
             } catch (_: Exception) {
-
                 false
-
             }
-
         }
 
         fun isHotspotIp(remoteIp: String?): Boolean {
@@ -593,7 +583,11 @@ class SyncForegroundService : Service() {
                 // Do not fight as client if we are currently hosting a local hotspot AP
                 if (isLocalHotspotInterfaceActive()) continue
 
-                val candidates = client.getGatewayCandidates()
+                val candidates = LinkedHashSet<String>()
+                for (udpPeer in client.discoverViaUdpQuick(700)) {
+                    candidates.add(udpPeer.ip)
+                }
+                candidates.addAll(client.getGatewayCandidates())
 
                 var connected = false
                 for (ip in candidates) {
@@ -1381,7 +1375,12 @@ class SyncForegroundService : Service() {
 
                     }
 
-                    val approved = withTimeoutOrNull(60_000L) { deferred.await() } ?: false
+                    showConnectionRequestNotification(deviceName)
+                    val approved = try {
+                        withTimeoutOrNull(60_000L) { deferred.await() } ?: false
+                    } finally {
+                        cancelConnectionRequestNotification()
+                    }
 
                     if (!approved) {
 
@@ -1724,6 +1723,29 @@ class SyncForegroundService : Service() {
 
         manager.notify((System.currentTimeMillis() % 10000).toInt() + 100, notification)
 
+    }
+
+    private fun showConnectionRequestNotification(deviceName: String) {
+        val openAppIntent = Intent(this, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
+        }
+        val pendingOpenAppIntent = PendingIntent.getActivity(
+            this, 3, openAppIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        val notification = NotificationCompat.Builder(this, CLIPBOARD_CHANNEL_ID)
+            .setContentTitle("🔗 Connection Request")
+            .setContentText("$deviceName wants to pair — tap to Approve or Decline")
+            .setSmallIcon(android.R.drawable.ic_menu_share)
+            .setContentIntent(pendingOpenAppIntent)
+            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setAutoCancel(true)
+            .build()
+        getSystemService(NotificationManager::class.java).notify(3, notification)
+    }
+
+    private fun cancelConnectionRequestNotification() {
+        getSystemService(NotificationManager::class.java).cancel(3)
     }
 
     private fun showClipboardReceivedNotification(content: String, sourceLabel: String = "Peer") {

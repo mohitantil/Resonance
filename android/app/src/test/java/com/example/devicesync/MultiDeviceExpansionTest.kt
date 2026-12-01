@@ -8,12 +8,15 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.DataInputStream
+import java.net.HttpURLConnection
 import java.net.ServerSocket
+import java.net.URL
 import java.security.MessageDigest
 import java.util.Base64
 import kotlin.random.Random
@@ -135,5 +138,156 @@ class MultiDeviceExpansionTest {
         clientJob.join()
         serverJob.join()
         ss.close()
+    }
+
+    @Test
+    fun `isTetherInterfaceName and isHotspotIp detect OEM Vivo OPPO hotspot prefixes`() {
+        for (iface in listOf("ap0", "wlan1", "wlan2", "softap0", "sap0", "rndis0", "swlan0", "ncm0")) {
+            assertTrue("Expected $iface to be treated as hotspot tether interface", isTetherInterfaceName(iface))
+        }
+        for (iface in listOf("wlan0", "rmnet_data0", "eth0", "lo")) {
+            assertFalse("Expected $iface not to be treated as hotspot tether interface", isTetherInterfaceName(iface))
+        }
+
+        // Vivo/OPPO hotspot subnet 10.57.25.x on wlan2 must resolve true for any host in prefix, false on wlan0
+        assertTrue(
+            isHotspotIp(
+                "10.57.25.176",
+                listOf(NetworkIfaceInfo("wlan2", true, listOf("10.57.25.1")))
+            )
+        )
+        assertFalse(
+            isHotspotIp(
+                "10.57.25.176",
+                listOf(NetworkIfaceInfo("wlan0", true, listOf("10.57.25.1")))
+            )
+        )
+    }
+
+    @Test
+    fun `SimpleWebSocketClient + SessionCrypto + cleartext HTTP hello loopback round-trip`() = runBlocking {
+        // 1. Verify cleartext LAN HTTP /hello succeeds over loopback without TLS errors
+        val httpSs = ServerSocket(0)
+        val httpPort = httpSs.localPort
+        val httpServerJob = launch(Dispatchers.IO) {
+            httpSs.accept().use { sock ->
+                val rawIn = sock.getInputStream().buffered()
+                val line = StringBuilder()
+                while (true) {
+                    val b = rawIn.read()
+                    if (b == -1) break
+                    if (b == '\n'.code) {
+                        if (line.toString().trimEnd('\r').isEmpty()) break
+                        line.clear()
+                    } else line.append(b.toChar())
+                }
+                val body = """{"status":"ok","device":"V2246","platform":"android"}"""
+                val headers = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${body.length}\r\nConnection: close\r\n\r\n"
+                sock.getOutputStream().write((headers + body).toByteArray(Charsets.US_ASCII))
+                sock.getOutputStream().flush()
+            }
+        }
+        val helloConn = (URL("http://127.0.0.1:$httpPort/hello").openConnection() as HttpURLConnection).apply {
+            connectTimeout = 2000
+            readTimeout = 2000
+        }
+        assertEquals(200, helloConn.responseCode)
+        val helloText = helloConn.inputStream.bufferedReader().readText()
+        assertTrue(helloText.contains("\"V2246\""))
+        helloConn.disconnect()
+        httpServerJob.join()
+        httpSs.close()
+
+        // 2. End-to-end ECDHE + encrypted clipboard message over SimpleWebSocketClient
+        val wsSs = ServerSocket(0)
+        val wsPort = wsSs.localPort
+        val serverCrypto = SessionCrypto().apply { generateKeyPair() }
+        val clientCrypto = SessionCrypto().apply { generateKeyPair() }
+        val clientMsg = CompletableDeferred<String>()
+        val serverDecrypted = CompletableDeferred<String>()
+
+        val wsServerJob = launch(Dispatchers.IO) {
+            wsSs.accept().use { sock ->
+                val rawIn = sock.getInputStream().buffered()
+                var key = ""
+                val line = StringBuilder()
+                while (true) {
+                    val b = rawIn.read()
+                    if (b == -1) break
+                    if (b == '\n'.code) {
+                        val s = line.toString().trimEnd('\r')
+                        if (s.isEmpty()) break
+                        if (s.startsWith("Sec-WebSocket-Key:", ignoreCase = true)) {
+                            key = s.substringAfter(':').trim()
+                        }
+                        line.clear()
+                    } else line.append(b.toChar())
+                }
+                val accept = Base64.getEncoder().encodeToString(
+                    MessageDigest.getInstance("SHA-1")
+                        .digest((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").toByteArray(Charsets.US_ASCII))
+                )
+                val out = sock.getOutputStream()
+                out.write(
+                    ("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: $accept\r\n\r\n")
+                        .toByteArray(Charsets.US_ASCII)
+                )
+                out.flush()
+
+                // Derive shared secret from client key sent via first masked frame
+                val dataIn = DataInputStream(rawIn)
+                val b0 = dataIn.readUnsignedByte()
+                val b1 = dataIn.readUnsignedByte()
+                assertEquals(0x81, b0)
+                val firstLen = when (val lenByte = b1 and 0x7F) {
+                    126 -> dataIn.readUnsignedShort()
+                    else -> lenByte
+                }
+                val mask = ByteArray(4).also { dataIn.readFully(it) }
+                val encPayload = ByteArray(firstLen).also { dataIn.readFully(it) }
+                for (i in encPayload.indices) encPayload[i] = (encPayload[i].toInt() xor mask[i % 4].toInt()).toByte()
+                val incomingCipher = String(encPayload, Charsets.UTF_8)
+                serverCrypto.deriveSharedSecret(clientCrypto.getPublicKeyBase64())
+                serverDecrypted.complete(serverCrypto.decrypt(incomingCipher))
+
+                // Reply with server-encrypted text frame + Close 1000
+                val replyCipher = serverCrypto.encrypt("Reply from V2246 ✓")
+                val replyBytes = replyCipher.toByteArray(Charsets.UTF_8)
+                out.write(0x81)
+                if (replyBytes.size <= 125) {
+                    out.write(replyBytes.size)
+                } else {
+                    out.write(126)
+                    out.write((replyBytes.size shr 8) and 0xFF)
+                    out.write(replyBytes.size and 0xFF)
+                }
+                out.write(replyBytes)
+                out.write(0x88); out.write(2); out.write(0x03); out.write(0xE8)
+                out.flush()
+            }
+        }
+
+        clientCrypto.deriveSharedSecret(serverCrypto.getPublicKeyBase64())
+        val wsClient = SimpleWebSocketClient("127.0.0.1", wsPort)
+        val wsClientJob = launch(Dispatchers.IO) {
+            wsClient.connectAndRun(
+                onOpen = {
+                    val cipher = clientCrypto.encrypt("Clipboard Vivo ↔ OPPO 🚀")
+                    wsClient.sendText(cipher)
+                },
+                onTextMessage = { cipher ->
+                    clientMsg.complete(clientCrypto.decrypt(cipher))
+                },
+                onClosed = { _, _ -> }
+            )
+        }
+
+        withTimeout(5_000L) {
+            assertEquals("Clipboard Vivo ↔ OPPO 🚀", serverDecrypted.await())
+            assertEquals("Reply from V2246 ✓", clientMsg.await())
+        }
+        wsClientJob.join()
+        wsServerJob.join()
+        wsSs.close()
     }
 }
