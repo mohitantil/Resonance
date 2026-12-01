@@ -3,6 +3,7 @@ using System.Diagnostics;
 using System.IO;
 using System.IO.Pipes;
 using System.Reflection;
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
@@ -23,6 +24,30 @@ namespace WindowsAgent
             Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
             "Microsoft", "Windows", "SendTo");
 
+        private static (string TargetPath, string Arguments, string WorkingDir) ResolveLaunchSpec()
+        {
+            var currentExe = Process.GetCurrentProcess().MainModule?.FileName;
+            var entryDll = Assembly.GetEntryAssembly()?.Location;
+
+            if (!string.IsNullOrEmpty(currentExe) &&
+                Path.GetFileNameWithoutExtension(currentExe).Equals("dotnet", StringComparison.OrdinalIgnoreCase) &&
+                !string.IsNullOrEmpty(entryDll) &&
+                File.Exists(entryDll))
+            {
+                return (
+                    currentExe,
+                    $"\"{entryDll}\"",
+                    Path.GetDirectoryName(entryDll) ?? AppDomain.CurrentDomain.BaseDirectory
+                );
+            }
+
+            var targetPath = (!string.IsNullOrEmpty(currentExe) && File.Exists(currentExe))
+                ? currentExe
+                : Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "WindowsAgent.exe");
+            var workingDir = Path.GetDirectoryName(targetPath) ?? AppDomain.CurrentDomain.BaseDirectory;
+            return (targetPath, "", workingDir);
+        }
+
         /// <summary>
         /// Registers a shortcut in the user's SendTo folder (%APPDATA%\Microsoft\Windows\SendTo).
         /// Supports both direct WindowsAgent.exe and portable dotnet.exe + WindowsAgent.dll (WDAC-safe).
@@ -36,29 +61,7 @@ namespace WindowsAgent
                 var shortcutLocation = Path.Combine(sendToPath, ShortcutFileName);
                 var legacyLocation = Path.Combine(sendToPath, LegacyShortcutFileName);
 
-                var currentExe = Process.GetCurrentProcess().MainModule?.FileName;
-                var entryDll = Assembly.GetEntryAssembly()?.Location;
-                string targetPath;
-                string arguments = "";
-                string workingDir;
-
-                if (!string.IsNullOrEmpty(currentExe) &&
-                    Path.GetFileNameWithoutExtension(currentExe).Equals("dotnet", StringComparison.OrdinalIgnoreCase) &&
-                    !string.IsNullOrEmpty(entryDll) &&
-                    File.Exists(entryDll))
-                {
-                    targetPath = currentExe;
-                    arguments = $"\"{entryDll}\"";
-                    workingDir = Path.GetDirectoryName(entryDll) ?? AppDomain.CurrentDomain.BaseDirectory;
-                }
-                else
-                {
-                    targetPath = (!string.IsNullOrEmpty(currentExe) && File.Exists(currentExe))
-                        ? currentExe
-                        : Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "WindowsAgent.exe");
-                    workingDir = Path.GetDirectoryName(targetPath) ?? AppDomain.CurrentDomain.BaseDirectory;
-                }
-
+                var (targetPath, arguments, workingDir) = ResolveLaunchSpec();
                 var iconPath = Path.Combine(workingDir, "app.ico");
                 var escShortcut = shortcutLocation.Replace("'", "''");
                 var escTarget = targetPath.Replace("'", "''");
@@ -99,12 +102,43 @@ namespace WindowsAgent
         }
 
         /// <summary>
-        /// Checks whether the SendTo shortcut is registered and points to valid target/arguments.
+        /// Checks whether the SendTo shortcut exists and points to the active executable/arguments.
         /// </summary>
         public static bool IsSendToRegistered()
         {
-            var sendToPath = GetSendToFolder();
-            return File.Exists(Path.Combine(sendToPath, ShortcutFileName));
+            var shortcutLocation = Path.Combine(GetSendToFolder(), ShortcutFileName);
+            if (!File.Exists(shortcutLocation)) return false;
+
+            object? shell = null;
+            object? shortcut = null;
+            try
+            {
+                var shellType = Type.GetTypeFromProgID("WScript.Shell");
+                if (shellType == null) return true;
+
+                shell = Activator.CreateInstance(shellType);
+                if (shell == null) return true;
+
+                shortcut = shellType.InvokeMember("CreateShortcut", BindingFlags.InvokeMethod, null, shell, [shortcutLocation]);
+                if (shortcut == null) return false;
+
+                var scType = shortcut.GetType();
+                var actualTarget = (scType.InvokeMember("TargetPath", BindingFlags.GetProperty, null, shortcut, null) as string ?? "").Trim();
+                var actualArgs = (scType.InvokeMember("Arguments", BindingFlags.GetProperty, null, shortcut, null) as string ?? "").Trim();
+                var (expectedTarget, expectedArgs, _) = ResolveLaunchSpec();
+
+                return string.Equals(actualTarget, expectedTarget.Trim(), StringComparison.OrdinalIgnoreCase) &&
+                       string.Equals(actualArgs, expectedArgs.Trim(), StringComparison.OrdinalIgnoreCase);
+            }
+            catch
+            {
+                return true;
+            }
+            finally
+            {
+                if (shortcut != null && Marshal.IsComObject(shortcut)) try { Marshal.FinalReleaseComObject(shortcut); } catch { }
+                if (shell != null && Marshal.IsComObject(shell)) try { Marshal.FinalReleaseComObject(shell); } catch { }
+            }
         }
 
         public static void StartIpcServer(Action<string[]> onFilesReceived, CancellationToken ct)

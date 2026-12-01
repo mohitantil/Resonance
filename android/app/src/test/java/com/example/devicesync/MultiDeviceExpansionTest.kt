@@ -290,4 +290,19 @@ class MultiDeviceExpansionTest {
         wsServerJob.join()
         wsSs.close()
     }
+
+    @Test
+    fun `copyStreamBounded supports unknown size when requireExactSize is false and enforces cap`() {
+        val payload = ByteArray(1024) { (it % 251).toByte() }
+        val out = ByteArrayOutputStream()
+        val copied = copyStreamBounded(
+            input = ByteArrayInputStream(payload),
+            output = out,
+            expectedSize = -1L,
+            maxTransferBytes = 4096L,
+            requireExactSize = false
+        )
+        assertEquals(1024L, copied)
+        assertArrayEquals(payload, out.toByteArray())
+    }
 }

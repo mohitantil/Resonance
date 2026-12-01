@@ -394,7 +394,13 @@ class PeerClientManager(
                     if (useEncryption) {
                         crypto.encryptStreamChunked(inputStream, outStream, onProgress)
                     } else {
-                        copyStream(inputStream, outStream, onProgress)
+                        copyStreamBounded(
+                            input = inputStream,
+                            output = outStream,
+                            expectedSize = info.size,
+                            requireExactSize = info.size > 0L,
+                            onBytesCopied = onProgress
+                        )
                     }
                     outStream.flush()
                 }
@@ -509,7 +515,13 @@ class PeerClientManager(
                     if (encMode == "CHUNKED_AES_GCM") {
                         crypto.decryptStreamChunked(netIn, outStream, maxPlainBytes = maxAllowed, onBytesProcessed = onProgress)
                     } else {
-                        copyStreamBounded(netIn, outStream, fileSize, onProgress)
+                        copyStreamBounded(
+                            input = netIn,
+                            output = outStream,
+                            expectedSize = fileSize,
+                            requireExactSize = fileSize > 0L,
+                            onBytesCopied = onProgress
+                        )
                     }
                 }
             }
@@ -614,36 +626,6 @@ class PeerClientManager(
 
             "pong" -> Unit
         }
-    }
-
-    private fun copyStream(input: InputStream, output: OutputStream, onBytes: (Long) -> Unit): Long {
-        val buffer = ByteArray(64 * 1024)
-        var total = 0L
-        while (true) {
-            val r = input.read(buffer)
-            if (r <= 0) break
-            output.write(buffer, 0, r)
-            total += r
-            onBytes(total)
-        }
-        return total
-    }
-
-    private fun copyStreamBounded(input: InputStream, output: OutputStream, expectedSize: Long, onBytes: (Long) -> Unit): Long {
-        val buffer = ByteArray(64 * 1024)
-        var total = 0L
-        while (true) {
-            val r = input.read(buffer)
-            if (r <= 0) break
-            total += r
-            if (total > FileTransferManager.MAX_TRANSFER_BYTES || (expectedSize > 0 && total > expectedSize)) {
-                throw IOException("Transfer exceeded expected size")
-            }
-            output.write(buffer, 0, r)
-            onBytes(total)
-        }
-        output.flush()
-        return total
     }
 
     private fun isLocalIp(ip: String): Boolean {

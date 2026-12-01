@@ -603,6 +603,9 @@ public static class Program
             var finished = await Task.WhenAny(serveTask, Task.Delay(3000));
             Assert(finished == serveTask && !await serveTask, "ServeUploadAsync did not cancel when final client disconnected");
             Assert(server.ConnectedClientsCount == 0, "Expected ConnectedClientsCount=0 after all clients closed");
+
+            // 4. SendTo target inspection runs cleanly in-process without throwing
+            _ = ShellIntegration.IsSendToRegistered();
         }
         finally
         {

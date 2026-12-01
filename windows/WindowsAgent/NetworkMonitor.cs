@@ -329,7 +329,7 @@ namespace WindowsAgent
 
             if (candidates.Count <= 1)
             {
-                foreach (var fallback in new[] { "192.168.43.1", "192.168.137.1", "172.20.10.1" })
+                foreach (var fallback in new[] { "192.168.43.1", "192.168.49.1", "192.168.137.1", "172.20.10.1" })
                 {
                     if (!IsLocalIpString(fallback) && !candidates.Contains(fallback))
                         candidates.Add(fallback);

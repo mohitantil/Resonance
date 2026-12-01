@@ -60,16 +60,17 @@ internal fun copyStreamBounded(
     expectedSize: Long,
     maxTransferBytes: Long = FileTransferManager.MAX_TRANSFER_BYTES,
     bufferSize: Int = 64 * 1024,
+    requireExactSize: Boolean = true,
     onBytesCopied: (Long) -> Unit = {}
 ): Long {
-    if (expectedSize <= 0L) {
+    if (requireExactSize && expectedSize <= 0L) {
         throw UploadBoundsException(400, "X-File-Size must be greater than 0")
     }
     if (expectedSize > maxTransferBytes) {
         throw UploadBoundsException(413, "file exceeds 5GB limit")
     }
 
-    val hardCap = minOf(expectedSize, maxTransferBytes)
+    val hardCap = if (expectedSize > 0L) minOf(expectedSize, maxTransferBytes) else maxTransferBytes
     val buffer = ByteArray(bufferSize)
     var totalRead = 0L
 
@@ -88,7 +89,7 @@ internal fun copyStreamBounded(
     }
 
     output.flush()
-    if (totalRead != expectedSize) {
+    if (requireExactSize && expectedSize > 0L && totalRead != expectedSize) {
         throw UploadBoundsException(400, "Incomplete upload: expected $expectedSize bytes, got $totalRead")
     }
     return totalRead
