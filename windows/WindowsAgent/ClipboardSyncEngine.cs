@@ -359,7 +359,7 @@ namespace WindowsAgent
                         {
                             _crypto.DeriveSharedSecret(remotePubKey);
                             SessionToken = token;
-                            IsHotspotMode = netMode != "SHARED_WIFI_LAN";
+                            IsHotspotMode = netMode != "SHARED_WIFI_LAN" || (!string.IsNullOrEmpty(_hotspotIp) && PeerServer.IsHotspotIp(_hotspotIp));
                             if (!string.IsNullOrEmpty(ConnectedPeerDeviceId) && !string.IsNullOrEmpty(ConnectedPeerName))
                             {
                                 _db.AddTrustedDevice(ConnectedPeerDeviceId, ConnectedPeerName, ConnectedPeerPlatform ?? "unknown");

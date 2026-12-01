@@ -1,6 +1,8 @@
 package com.example.devicesync
 
 import android.content.Context
+import android.net.nsd.NsdManager
+import android.net.nsd.NsdServiceInfo
 import android.util.Log
 import com.example.devicesync.crypto.SessionCrypto
 import com.example.devicesync.data.StoragePreferences
@@ -25,6 +27,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import java.io.BufferedInputStream
 import java.io.BufferedOutputStream
 import java.io.IOException
@@ -173,16 +176,80 @@ class PeerClientManager(
         found.values.toList()
     }
 
+    suspend fun discoverViaNsd(timeoutMs: Int = 1000): List<DiscoveredDevice> = withContext(Dispatchers.IO) {
+        val nsd = runCatching {
+            context.applicationContext.getSystemService(Context.NSD_SERVICE) as? NsdManager
+        }.getOrNull() ?: return@withContext emptyList()
+
+        val found = ConcurrentHashMap<String, DiscoveredDevice>()
+        val seenServices = Collections.synchronizedSet(HashSet<String>())
+        val resolveJobs = Collections.synchronizedSet(HashSet<Job>())
+        val myId = StoragePreferences.getOrCreateDeviceId(context)
+        val myName = StoragePreferences.getDeviceName(context)
+
+        val discoveryListener = object : NsdManager.DiscoveryListener {
+            override fun onDiscoveryStarted(regType: String) {}
+            override fun onDiscoveryStopped(serviceType: String) {}
+            override fun onStartDiscoveryFailed(serviceType: String, errorCode: Int) {}
+            override fun onStopDiscoveryFailed(serviceType: String, errorCode: Int) {}
+            override fun onServiceLost(serviceInfo: NsdServiceInfo) {}
+
+            override fun onServiceFound(serviceInfo: NsdServiceInfo) {
+                val svcName = serviceInfo.serviceName ?: return
+                if (!seenServices.add(svcName)) return
+                @Suppress("DEPRECATION")
+                runCatching {
+                    nsd.resolveService(serviceInfo, object : NsdManager.ResolveListener {
+                        override fun onResolveFailed(si: NsdServiceInfo, errorCode: Int) {}
+                        override fun onServiceResolved(resolved: NsdServiceInfo) {
+                            @Suppress("DEPRECATION")
+                            val host = resolved.host as? Inet4Address ?: return
+                            val ip = host.hostAddress ?: return
+                            if (isLocalIp(ip)) return
+                            val job = scope.launch(Dispatchers.IO) {
+                                val peer = probePeerHello(ip, timeoutMs = 700)
+                                    ?: DiscoveredDevice(
+                                        ip = ip,
+                                        name = resolved.serviceName?.takeIf { it != myName } ?: ip,
+                                        platform = "unknown"
+                                    )
+                                if (peer.deviceId.isEmpty() || peer.deviceId != myId) {
+                                    found[ip] = peer
+                                }
+                            }
+                            resolveJobs.add(job)
+                        }
+                    })
+                }
+            }
+        }
+
+        try {
+            nsd.discoverServices("_devicesync._tcp.", NsdManager.PROTOCOL_DNS_SD, discoveryListener)
+            delay(timeoutMs.toLong())
+            val pending = synchronized(resolveJobs) { resolveJobs.toList() }
+            pending.forEach { withTimeoutOrNull(500L) { it.join() } }
+        } catch (e: Exception) {
+            Log.d(TAG, "NSD browse exception: ${e.message}")
+        } finally {
+            runCatching { nsd.stopServiceDiscovery(discoveryListener) }
+        }
+        found.values.toList()
+    }
+
     suspend fun discoverPeers(): List<DiscoveredDevice> = withContext(Dispatchers.IO) {
         val discovered = ConcurrentHashMap<String, DiscoveredDevice>()
         val myId = StoragePreferences.getOrCreateDeviceId(context)
 
-        // 1. UDP Broadcast ping on port 7777 (shared helper)
-        for (peer in discoverViaUdpQuick(timeoutMs = 1100)) {
-            discovered[peer.ip] = peer
+        // 1. Run UDP broadcast ping and mDNS (NSD) browse concurrently
+        coroutineScope {
+            val udpTask = async { discoverViaUdpQuick(timeoutMs = 1100) }
+            val nsdTask = async { discoverViaNsd(timeoutMs = 1100) }
+            for (peer in udpTask.await()) discovered[peer.ip] = peer
+            for (peer in nsdTask.await()) discovered[peer.ip] = peer
         }
 
-        // 2. Probe gateway / hotspot / saved peers directly in case UDP broadcast is blocked on AP isolation
+        // 2. Probe dynamic OS gateways / DHCP servers / last IP + real CIDR subnets
         val directCandidates = getGatewayCandidates().toMutableSet()
         directCandidates.addAll(getLocalSubnetIps())
 
@@ -228,11 +295,17 @@ class PeerClientManager(
 
         disconnectInternal(manual = false)
 
+        val netSnap = collectRuntimeNetworkSnapshot(context)
         connectedPeerIp = ip
         connectedPeerDeviceId = peerMeta.deviceId
         connectedPeerName = peerMeta.name
         connectedPeerPlatform = peerMeta.platform
-        isHotspotMode = peerMeta.isHotspot
+        isHotspotMode = peerMeta.isHotspot || isHotspotIp(
+            remoteIp = ip,
+            interfaces = netSnap.interfaces,
+            clientGatewayIps = netSnap.clientGatewayIps,
+            isWifiApEnabled = netSnap.isWifiApEnabled
+        )
         StoragePreferences.setLastPeerIp(context, ip)
 
         val client = SimpleWebSocketClient(host = ip, port = PORT, path = "/sync")
@@ -636,12 +709,8 @@ class PeerClientManager(
     fun getGatewayCandidates(): List<String> {
         val candidates = LinkedHashSet<String>()
         StoragePreferences.getLastPeerIp(context)?.let { candidates.add(it) }
-        for (addr in getLocalAddresses()) {
-            val bytes = addr.address
-            val gw = "${bytes[0].toInt() and 0xFF}.${bytes[1].toInt() and 0xFF}.${bytes[2].toInt() and 0xFF}.1"
-            if (gw != addr.hostAddress) candidates.add(gw)
-        }
-        candidates.addAll(listOf("192.168.43.1", "192.168.49.1", "192.168.137.1", "172.20.10.1"))
+        val snapshot = collectRuntimeNetworkSnapshot(context)
+        candidates.addAll(snapshot.clientGatewayIps)
         return candidates.filter { !isLocalIp(it) }
     }
 
@@ -650,7 +719,7 @@ class PeerClientManager(
         try {
             val interfaces = NetworkInterface.getNetworkInterfaces() ?: return list
             for (iface in interfaces) {
-                if (!iface.isUp || iface.isLoopback) continue
+                if (!iface.isUp || iface.isLoopback || iface.isPointToPoint) continue
                 for (addr in iface.inetAddresses) {
                     if (addr is Inet4Address) list.add(addr)
                 }
@@ -659,17 +728,16 @@ class PeerClientManager(
         return list
     }
 
-    private fun getLocalSubnetIps(): List<String> {
-        val result = mutableListOf<String>()
-        for (addr in getLocalAddresses()) {
-            val bytes = addr.address
-            val prefix = "${bytes[0].toInt() and 0xFF}.${bytes[1].toInt() and 0xFF}.${bytes[2].toInt() and 0xFF}"
-            val selfHost = bytes[3].toInt() and 0xFF
-            for (h in 1..254) {
-                if (h != selfHost) result.add("$prefix.$h")
+    fun getLocalSubnetIps(): List<String> {
+        val result = LinkedHashSet<String>()
+        val snapshot = collectRuntimeNetworkSnapshot(context)
+        for (iface in snapshot.interfaces) {
+            if (!iface.isUp || iface.isLoopback || iface.isPointToPoint) continue
+            for (cidr in iface.ipv4Addresses) {
+                result.addAll(enumerateSubnetPeerIps(cidr.address, cidr.prefixLength, maxHosts = 512))
             }
         }
-        return result
+        return result.toList()
     }
 
     private fun getSubnetBroadcastAddresses(): List<InetAddress> {

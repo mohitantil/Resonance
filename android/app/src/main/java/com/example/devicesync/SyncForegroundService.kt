@@ -141,6 +141,7 @@ class SyncForegroundService : Service() {
 
         private val _connectedClients = ConcurrentHashMap<String, ClientSession>()
         @Volatile private var peerClientManager: PeerClientManager? = null
+        @Volatile private var appContext: Context? = null
         val connectedPeerLabel = kotlinx.coroutines.flow.MutableStateFlow<String?>(null)
 
         fun refreshConnectedPeerLabel() {
@@ -241,49 +242,22 @@ class SyncForegroundService : Service() {
 
         fun isLocalHotspotInterfaceActive(): Boolean {
             return try {
-                val interfaces = NetworkInterface.getNetworkInterfaces()?.toList().orEmpty()
-                interfaces.any { iface ->
-                    isTetherInterfaceName(iface.name) &&
-                        iface.isUp &&
-                        iface.interfaceAddresses.any { (it.address as? java.net.Inet4Address)?.hostAddress != null }
-                }
+                val snap = collectRuntimeNetworkSnapshot(appContext)
+                snap.isWifiApEnabled || snap.interfaces.any { isLocalHotspotInterface(it) }
             } catch (_: Exception) {
                 false
             }
         }
 
         fun isHotspotIp(remoteIp: String?): Boolean {
-
             if (remoteIp.isNullOrBlank()) return false
-
-            val interfaces = try {
-
-                NetworkInterface.getNetworkInterfaces()?.toList().orEmpty().map { iface ->
-
-                    NetworkIfaceInfo(
-
-                        name = iface.name,
-
-                        isUp = iface.isUp,
-
-                        ipv4Addresses = iface.interfaceAddresses.mapNotNull { addr ->
-
-                            (addr.address as? java.net.Inet4Address)?.hostAddress
-
-                        }
-
-                    )
-
-                }
-
-            } catch (_: Exception) {
-
-                emptyList()
-
-            }
-
-            return isHotspotIp(remoteIp, interfaces)
-
+            val snap = collectRuntimeNetworkSnapshot(appContext)
+            return isHotspotIp(
+                remoteIp = remoteIp,
+                interfaces = snap.interfaces,
+                clientGatewayIps = snap.clientGatewayIps,
+                isWifiApEnabled = snap.isWifiApEnabled
+            )
         }
 
         /**
@@ -411,6 +385,7 @@ class SyncForegroundService : Service() {
     override fun onCreate() {
 
         super.onCreate()
+        appContext = applicationContext
 
         createNotificationChannels()
 
@@ -572,29 +547,37 @@ class SyncForegroundService : Service() {
     private fun startBackgroundKeepaliveLoop() {
         serviceScope.launch(Dispatchers.IO) {
             var deferCount = 0
+            var sweepCycle = 0
             val myId = StoragePreferences.getOrCreateDeviceId(applicationContext)
             while (isActive) {
                 delay(8_000L)
                 val client = peerClientManager ?: continue
                 if (connectedClientsCount > 0 || client.isConnected || client.isAuthenticated || client.manuallyDisconnected || client.wasRejectedByPeer) {
                     deferCount = 0
+                    sweepCycle = 0
                     continue
                 }
                 // Do not fight as client if we are currently hosting a local hotspot AP
                 if (isLocalHotspotInterfaceActive()) continue
 
-                val candidates = LinkedHashSet<String>()
-                for (udpPeer in client.discoverViaUdpQuick(700)) {
-                    candidates.add(udpPeer.ip)
+                sweepCycle++
+                val discoveredByIp = LinkedHashMap<String, DiscoveredDevice>()
+                coroutineScope {
+                    val udpTask = async { client.discoverViaUdpQuick(700) }
+                    val nsdTask = async { client.discoverViaNsd(700) }
+                    for (p in udpTask.await()) discoveredByIp[p.ip] = p
+                    for (p in nsdTask.await()) discoveredByIp[p.ip] = p
                 }
+
+                val candidates = LinkedHashSet<String>()
+                candidates.addAll(discoveredByIp.keys)
                 candidates.addAll(client.getGatewayCandidates())
 
                 var connected = false
                 for (ip in candidates) {
                     val peer = client.probePeerHello(ip, timeoutMs = 600) ?: continue
                     val isTrusted = peer.deviceId.isNotEmpty() && trustedDeviceDao.countById(peer.deviceId) > 0
-                    // Connect immediately to hotspot hosts, or to trusted Android/peer devices respecting tie-breaker
-                    if (peer.isHotspot || (isTrusted && peer.platform == "android")) {
+                    if (peer.isHotspot || isTrusted) {
                         if (!peer.isHotspot && peer.deviceId.isNotEmpty() && myId > peer.deviceId && deferCount < 1) {
                             deferCount++
                             break
@@ -602,6 +585,21 @@ class SyncForegroundService : Service() {
                         deferCount = 0
                         connected = client.connectToPeer(ip, manual = false)
                         if (connected) break
+                    }
+                }
+
+                // Periodically sweep local CIDR subnets if UDP broadcast & gateway probes didn't connect
+                if (!connected && sweepCycle % 3 == 0) {
+                    for (peer in client.discoverPeers()) {
+                        val isTrusted = peer.deviceId.isNotEmpty() && trustedDeviceDao.countById(peer.deviceId) > 0
+                        if (peer.isHotspot || isTrusted) {
+                            if (!peer.isHotspot && peer.deviceId.isNotEmpty() && myId > peer.deviceId && deferCount < 1) {
+                                deferCount++
+                                break
+                            }
+                            deferCount = 0
+                            if (client.connectToPeer(peer.ip, manual = false)) break
+                        }
                     }
                 }
             }
@@ -1661,7 +1659,7 @@ class SyncForegroundService : Service() {
 
         return NotificationCompat.Builder(this, CHANNEL_ID)
 
-            .setContentTitle("Local Sync Agent")
+            .setContentTitle("DeviceSync")
 
             .setContentText(statusText)
 

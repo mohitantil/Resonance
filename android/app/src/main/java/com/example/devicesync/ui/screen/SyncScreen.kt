@@ -75,19 +75,12 @@ fun SyncScreen(viewModel: SyncViewModel) {
                             modifier = Modifier.size(28.dp).clip(RoundedCornerShape(6.dp))
                         )
                         Spacer(modifier = Modifier.width(8.dp))
-                        Column {
-                            Text(
-                                text = "Local Sync Agent",
-                                color = SyncColors.Text,
-                                fontWeight = FontWeight.Bold,
-                                fontSize = 19.sp
-                            )
-                            Text(
-                                text = "Multi-Device Seamless Sync",
-                                color = SyncColors.Subtext,
-                                fontSize = 11.sp
-                            )
-                        }
+                        Text(
+                            text = "DeviceSync",
+                            color = SyncColors.Text,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 19.sp
+                        )
                     }
                 },
                 actions = {

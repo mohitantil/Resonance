@@ -165,31 +165,51 @@ class UploadValidationAndBoundsTest {
     }
 
     @Test
-    fun `isHotspotIp checks iface isUp and ignores non-tether or down interfaces`() {
+    fun `isHotspotIp dynamically validates unmanaged local interfaces, gateway sets, and masks`() {
         assertFalse(isHotspotIp(null, emptyList()))
         assertFalse(isHotspotIp("", emptyList()))
-        assertTrue(isHotspotIp("192.168.43.10", emptyList()))
-        assertTrue(isHotspotIp("192.168.137.42", emptyList()))
-        assertTrue(isHotspotIp("172.20.10.3", emptyList()))
+        assertFalse(isHotspotIp("127.0.0.1", emptyList(), clientGatewayIps = setOf("127.0.0.1")))
 
-        val downTether = listOf(
-            NetworkIfaceInfo(name = "ap0", isUp = false, ipv4Addresses = listOf("192.168.55.1"))
+        val downLocal = listOf(
+            NetworkIfaceInfo(
+                name = "custom_ap",
+                isUp = false,
+                ipv4Addresses = listOf(Ipv4Cidr("10.88.14.1", 24))
+            )
         )
-        assertFalse(isHotspotIp("192.168.55.20", downTether))
+        assertFalse(isHotspotIp("10.88.14.20", downLocal))
 
-        val upTether = listOf(
-            NetworkIfaceInfo(name = "swlan0", isUp = true, ipv4Addresses = listOf("192.168.55.1"))
+        val upUnmanagedLocal = listOf(
+            NetworkIfaceInfo(
+                name = "custom_ap",
+                isUp = true,
+                isUpstreamManaged = false,
+                ipv4Addresses = listOf(Ipv4Cidr("10.88.14.1", 24))
+            )
         )
-        assertTrue(isHotspotIp("192.168.55.20", upTether))
+        assertTrue(isHotspotIp("10.88.14.20", upUnmanagedLocal))
 
-        val upWifiNonTether = listOf(
-            NetworkIfaceInfo(name = "wlan0", isUp = true, ipv4Addresses = listOf("192.168.1.5"))
+        val upstreamManagedWifi = listOf(
+            NetworkIfaceInfo(
+                name = "wlan0",
+                isUp = true,
+                isUpstreamManaged = true,
+                ipv4Addresses = listOf(Ipv4Cidr("192.168.43.5", 24))
+            )
         )
-        assertFalse(isHotspotIp("192.168.1.25", upWifiNonTether))
+        // Managed router client talks to another peer on same subnet -> NOT hotspot (must stay E2EE)
+        assertFalse(isHotspotIp("192.168.43.25", upstreamManagedWifi, clientGatewayIps = setOf("192.168.43.1")))
+        // Direct connection to our OS-reported gateway/DHCP server -> IS hotspot
+        assertTrue(isHotspotIp("192.168.43.1", upstreamManagedWifi, clientGatewayIps = setOf("192.168.43.1")))
 
-        val upTetherIpv6Only = listOf(
-            NetworkIfaceInfo(name = "rndis0", isUp = true, ipv4Addresses = listOf("fe80::1"))
+        val p2pTunnel = listOf(
+            NetworkIfaceInfo(
+                name = "carrier_ims",
+                isUp = true,
+                isPointToPoint = true,
+                ipv4Addresses = listOf(Ipv4Cidr("10.10.10.2", 30))
+            )
         )
-        assertFalse(isHotspotIp("fe80::2", upTetherIpv6Only))
+        assertFalse(isHotspotIp("10.10.10.1", p2pTunnel))
     }
 }

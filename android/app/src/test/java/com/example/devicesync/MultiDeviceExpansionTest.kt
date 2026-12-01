@@ -24,10 +24,36 @@ import kotlin.random.Random
 class MultiDeviceExpansionTest {
 
     @Test
-    fun `isHotspotIp recognizes Wi-Fi Direct 192_168_49 subnet as hotspot`() {
-        assertTrue(isHotspotIp("192.168.49.12", emptyList()))
-        assertTrue(isHotspotIp("192.168.43.1", emptyList()))
-        assertTrue(isHotspotIp("192.168.137.5", emptyList()))
+    fun `isHotspotIp uses real CIDR prefix lengths and OS gateways with zero hardcoded subnets`() {
+        // /23 dynamic hotspot subnet (172.27.4.0 - 172.27.5.255) on arbitrary interface name
+        val slash23Ap = listOf(
+            NetworkIfaceInfo(
+                name = "ap_custom0",
+                isUp = true,
+                isUpstreamManaged = false,
+                ipv4Addresses = listOf(Ipv4Cidr("172.27.4.1", 23))
+            )
+        )
+        assertTrue(isHotspotIp("172.27.5.88", slash23Ap))
+        assertFalse(isHotspotIp("172.27.6.1", slash23Ap))
+
+        // Upstream managed client joined to arbitrary OEM hotspot host (e.g. 10.57.25.176)
+        val clientWifi = listOf(
+            NetworkIfaceInfo(
+                name = "wlan0",
+                isUp = true,
+                isUpstreamManaged = true,
+                ipv4Addresses = listOf(Ipv4Cidr("10.57.25.42", 24))
+            )
+        )
+        assertTrue(isHotspotIp("10.57.25.176", clientWifi, clientGatewayIps = setOf("10.57.25.176")))
+        assertFalse(isHotspotIp("10.57.25.99", clientWifi, clientGatewayIps = setOf("10.57.25.176")))
+
+        // AP+STA concurrency mode where OS WifiManager reports AP enabled on same interface
+        assertTrue(isHotspotIp("10.57.25.99", clientWifi, clientGatewayIps = emptySet(), isWifiApEnabled = true))
+
+        // Real CIDR enumeration on /30 produces exactly the peer host
+        assertEquals(listOf("10.12.0.1"), enumerateSubnetPeerIps("10.12.0.2", 30))
     }
 
     @Test
@@ -141,27 +167,11 @@ class MultiDeviceExpansionTest {
     }
 
     @Test
-    fun `isTetherInterfaceName and isHotspotIp detect OEM Vivo OPPO hotspot prefixes`() {
-        for (iface in listOf("ap0", "wlan1", "wlan2", "softap0", "sap0", "rndis0", "swlan0", "ncm0")) {
-            assertTrue("Expected $iface to be treated as hotspot tether interface", isTetherInterfaceName(iface))
-        }
-        for (iface in listOf("wlan0", "rmnet_data0", "eth0", "lo")) {
-            assertFalse("Expected $iface not to be treated as hotspot tether interface", isTetherInterfaceName(iface))
-        }
-
-        // Vivo/OPPO hotspot subnet 10.57.25.x on wlan2 must resolve true for any host in prefix, false on wlan0
-        assertTrue(
-            isHotspotIp(
-                "10.57.25.176",
-                listOf(NetworkIfaceInfo("wlan2", true, listOf("10.57.25.1")))
-            )
-        )
-        assertFalse(
-            isHotspotIp(
-                "10.57.25.176",
-                listOf(NetworkIfaceInfo("wlan0", true, listOf("10.57.25.1")))
-            )
-        )
+    fun `enumerateSubnetPeerIps caps huge prefixes around local block`() {
+        val ips = enumerateSubnetPeerIps("10.200.5.9", prefixLength = 16, maxHosts = 512)
+        assertEquals(253, ips.size)
+        assertTrue(ips.contains("10.200.5.1"))
+        assertFalse(ips.contains("10.200.5.9"))
     }
 
     @Test

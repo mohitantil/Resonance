@@ -254,32 +254,58 @@ namespace WindowsAgent
         private static List<string> BuildLocalSubnetCandidates(ICollection<string> alreadyProbed)
         {
             var list = new List<string>();
+            var seen = new HashSet<string>(alreadyProbed, StringComparer.Ordinal);
             foreach (var iface in NetworkInterface.GetAllNetworkInterfaces())
             {
                 if (iface.OperationalStatus != OperationalStatus.Up ||
-                    iface.NetworkInterfaceType == NetworkInterfaceType.Loopback)
+                    iface.NetworkInterfaceType == NetworkInterfaceType.Loopback ||
+                    iface.NetworkInterfaceType == NetworkInterfaceType.Tunnel ||
+                    iface.NetworkInterfaceType == NetworkInterfaceType.Ppp)
                     continue;
 
                 foreach (var unicast in iface.GetIPProperties().UnicastAddresses)
                 {
-                    if (unicast.Address.AddressFamily != AddressFamily.InterNetwork) continue;
-                    var bytes = unicast.Address.GetAddressBytes();
-                    bool isPrivate = (bytes[0] == 192 && bytes[1] == 168) ||
-                                     bytes[0] == 10 ||
-                                     (bytes[0] == 172 && bytes[1] >= 16 && bytes[1] <= 31);
-                    if (!isPrivate) continue;
+                    if (unicast.Address.AddressFamily != AddressFamily.InterNetwork || unicast.IPv4Mask == null) continue;
+                    if (!PeerServer.IsPrivateRfc1918Ipv4(unicast.Address)) continue;
 
-                    var prefix = $"{bytes[0]}.{bytes[1]}.{bytes[2]}";
-                    for (int host = 1; host <= 254; host++)
+                    foreach (var candidate in EnumerateSubnetHosts(unicast.Address, unicast.IPv4Mask, maxHosts: 512))
                     {
-                        if (host == bytes[3]) continue;
-                        var candidate = $"{prefix}.{host}";
-                        if (!alreadyProbed.Contains(candidate) && !list.Contains(candidate))
-                            list.Add(candidate);
+                        if (seen.Add(candidate)) list.Add(candidate);
                     }
                 }
             }
             return list;
+        }
+
+        internal static List<string> EnumerateSubnetHosts(IPAddress address, IPAddress mask, int maxHosts = 512)
+        {
+            var result = new List<string>();
+            var ipBytes = address.GetAddressBytes();
+            var maskBytes = mask.GetAddressBytes();
+            if (ipBytes.Length != 4 || maskBytes.Length != 4) return result;
+
+            uint ipUint = (uint)((ipBytes[0] << 24) | (ipBytes[1] << 16) | (ipBytes[2] << 8) | ipBytes[3]);
+            uint maskUint = (uint)((maskBytes[0] << 24) | (maskBytes[1] << 16) | (maskBytes[2] << 8) | maskBytes[3]);
+            uint net = ipUint & maskUint;
+            uint bcast = net | ~maskUint;
+            if (bcast <= net + 1) return result;
+
+            uint first = net + 1;
+            uint last = bcast - 1;
+            ulong span = (ulong)last - first + 1;
+            if (span > (ulong)maxHosts)
+            {
+                uint blockBase = ipUint & 0xFFFFFF00u;
+                first = blockBase + 1;
+                last = blockBase + 254;
+            }
+
+            for (uint cur = first; cur <= last; cur++)
+            {
+                if (cur == ipUint) continue;
+                result.Add($"{(cur >> 24) & 0xFF}.{(cur >> 16) & 0xFF}.{(cur >> 8) & 0xFF}.{cur & 0xFF}");
+            }
+            return result;
         }
 
         private async Task<List<string>> BuildCandidateListAsync()
@@ -316,23 +342,26 @@ namespace WindowsAgent
             foreach (var iface in NetworkInterface.GetAllNetworkInterfaces())
             {
                 if (iface.OperationalStatus != OperationalStatus.Up ||
-                    iface.NetworkInterfaceType == NetworkInterfaceType.Loopback)
+                    iface.NetworkInterfaceType == NetworkInterfaceType.Loopback ||
+                    iface.NetworkInterfaceType == NetworkInterfaceType.Tunnel ||
+                    iface.NetworkInterfaceType == NetworkInterfaceType.Ppp)
                     continue;
 
-                foreach (var gw in iface.GetIPProperties().GatewayAddresses)
+                var ipProps = iface.GetIPProperties();
+                foreach (var gw in ipProps.GatewayAddresses)
                 {
+                    if (gw.Address.AddressFamily != AddressFamily.InterNetwork) continue;
                     var gwIp = gw.Address.ToString();
                     if (!string.IsNullOrWhiteSpace(gwIp) && gwIp != "0.0.0.0" && !IsLocalIpString(gwIp) && !candidates.Contains(gwIp))
                         candidates.Add(gwIp);
                 }
-            }
 
-            if (candidates.Count <= 1)
-            {
-                foreach (var fallback in new[] { "192.168.43.1", "192.168.49.1", "192.168.137.1", "172.20.10.1" })
+                foreach (var dhcp in ipProps.DhcpServerAddresses)
                 {
-                    if (!IsLocalIpString(fallback) && !candidates.Contains(fallback))
-                        candidates.Add(fallback);
+                    if (dhcp.AddressFamily != AddressFamily.InterNetwork) continue;
+                    var dhcpIp = dhcp.ToString();
+                    if (!string.IsNullOrWhiteSpace(dhcpIp) && dhcpIp != "0.0.0.0" && !IsLocalIpString(dhcpIp) && !candidates.Contains(dhcpIp))
+                        candidates.Add(dhcpIp);
                 }
             }
             return await Task.FromResult(candidates);
@@ -426,7 +455,8 @@ namespace WindowsAgent
                     var name = obj["device"]?.ToString() ?? ip;
                     var platform = obj["platform"]?.ToString() ?? "android";
                     var netMode = obj["networkMode"]?.ToString() ?? "";
-                    return new DiscoveredPeer(ip, name, platform, deviceId, netMode == "HOTSPOT_DIRECT");
+                    bool isHotspot = netMode == "HOTSPOT_DIRECT" || PeerServer.IsHotspotIp(ip);
+                    return new DiscoveredPeer(ip, name, platform, deviceId, isHotspot);
                 }
                 catch
                 {

@@ -8,6 +8,7 @@ using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Net;
+using System.Net.NetworkInformation;
 using System.Net.Sockets;
 using System.Net.WebSockets;
 using System.Security.Cryptography;
@@ -846,41 +847,137 @@ namespace WindowsAgent
             catch { }
         }
 
-        private static bool IsHotspotIp(string ip)
+        internal readonly record struct LocalSubnetBinding(
+            IPAddress LocalAddress,
+            IPAddress SubnetMask,
+            NetworkInterfaceType InterfaceType,
+            IReadOnlyList<IPAddress> GatewayAddresses,
+            IReadOnlyList<IPAddress> DhcpServerAddresses);
+
+        internal static bool IsHotspotIp(string ip)
         {
-            if (ip.StartsWith("192.168.43.", StringComparison.Ordinal) ||
-                ip.StartsWith("192.168.49.", StringComparison.Ordinal) ||
-                ip.StartsWith("192.168.137.", StringComparison.Ordinal) ||
-                ip.StartsWith("172.20.10.", StringComparison.Ordinal) ||
-                ip.StartsWith("10.0.0.", StringComparison.Ordinal))
-            {
-                return true;
-            }
+            if (string.IsNullOrWhiteSpace(ip) || !IPAddress.TryParse(ip.Trim(), out var parsed))
+                return false;
+
+            if (parsed.IsIPv4MappedToIPv6) parsed = parsed.MapToIPv4();
+            if (IPAddress.IsLoopback(parsed) || parsed.AddressFamily != AddressFamily.InterNetwork)
+                return false;
 
             try
             {
-                foreach (var iface in System.Net.NetworkInformation.NetworkInterface.GetAllNetworkInterfaces())
-                {
-                    if (iface.OperationalStatus != System.Net.NetworkInformation.OperationalStatus.Up) continue;
-                    var desc = iface.Description;
-                    var name = iface.Name;
-                    bool isVirtualAp = desc.Contains("Wi-Fi Direct Virtual Adapter", StringComparison.OrdinalIgnoreCase) ||
-                                       name.StartsWith("Local Area Connection*", StringComparison.OrdinalIgnoreCase);
-                    if (!isVirtualAp) continue;
+                var bindings = CollectLocalSubnetBindings();
+                bool tetheringOn = IsWindowsMobileHotspotEnabled();
+                return EvaluateHotspotMatch(parsed, bindings, tetheringOn);
+            }
+            catch
+            {
+                return false;
+            }
+        }
 
-                    foreach (var ua in iface.GetIPProperties().UnicastAddresses)
-                    {
-                        if (ua.Address.AddressFamily != AddressFamily.InterNetwork) continue;
-                        var host = ua.Address.ToString();
-                        var dot = host.LastIndexOf('.');
-                        if (dot > 0 && ip.StartsWith(host[..(dot + 1)], StringComparison.Ordinal))
-                            return true;
-                    }
+        internal static bool EvaluateHotspotMatch(
+            IPAddress peerAddr,
+            IReadOnlyList<LocalSubnetBinding> bindings,
+            bool isMobileHotspotOn = false)
+        {
+            if (peerAddr.IsIPv4MappedToIPv6) peerAddr = peerAddr.MapToIPv4();
+            if (IPAddress.IsLoopback(peerAddr) || peerAddr.AddressFamily != AddressFamily.InterNetwork)
+                return false;
+
+            foreach (var b in bindings)
+            {
+                if (!IsPrivateRfc1918Ipv4(b.LocalAddress)) continue;
+                if (!IsInSameSubnet(peerAddr, b.LocalAddress, b.SubnetMask)) continue;
+
+                // 1. Peer IP is the OS-assigned default gateway or DHCP server for this link (phone hotspot / USB tether host)
+                if (b.GatewayAddresses.Any(g => g.Equals(peerAddr)) ||
+                    b.DhcpServerAddresses.Any(d => d.Equals(peerAddr)))
+                {
+                    return true;
+                }
+
+                // 2. Local Wireless SoftAP / Mobile Hotspot host interface (no external router gateway/DHCP server)
+                if (b.GatewayAddresses.Count == 0 && b.DhcpServerAddresses.Count == 0 &&
+                    b.InterfaceType == NetworkInterfaceType.Wireless80211)
+                {
+                    return true;
+                }
+
+                // 3. OS WinRT reports Mobile Hotspot active and peer shares an unmanaged private non-tunnel interface
+                if (isMobileHotspotOn && b.GatewayAddresses.Count == 0 && b.DhcpServerAddresses.Count == 0 &&
+                    b.InterfaceType != NetworkInterfaceType.Ethernet)
+                {
+                    return true;
                 }
             }
-            catch { }
 
             return false;
+        }
+
+        internal static bool IsInSameSubnet(IPAddress a, IPAddress b, IPAddress mask)
+        {
+            var aBytes = a.GetAddressBytes();
+            var bBytes = b.GetAddressBytes();
+            var mBytes = mask.GetAddressBytes();
+            if (aBytes.Length != 4 || bBytes.Length != 4 || mBytes.Length != 4) return false;
+            for (int i = 0; i < 4; i++)
+            {
+                if ((aBytes[i] & mBytes[i]) != (bBytes[i] & mBytes[i])) return false;
+            }
+            return true;
+        }
+
+        internal static bool IsPrivateRfc1918Ipv4(IPAddress addr)
+        {
+            if (addr.AddressFamily != AddressFamily.InterNetwork) return false;
+            var b = addr.GetAddressBytes();
+            return b[0] == 10 ||
+                   (b[0] == 172 && b[1] >= 16 && b[1] <= 31) ||
+                   (b[0] == 192 && b[1] == 168);
+        }
+
+        private static List<LocalSubnetBinding> CollectLocalSubnetBindings()
+        {
+            var list = new List<LocalSubnetBinding>();
+            foreach (var iface in NetworkInterface.GetAllNetworkInterfaces())
+            {
+                if (iface.OperationalStatus != OperationalStatus.Up ||
+                    iface.NetworkInterfaceType == NetworkInterfaceType.Loopback ||
+                    iface.NetworkInterfaceType == NetworkInterfaceType.Tunnel ||
+                    iface.NetworkInterfaceType == NetworkInterfaceType.Ppp)
+                    continue;
+
+                var props = iface.GetIPProperties();
+                var gateways = props.GatewayAddresses
+                    .Select(g => g.Address)
+                    .Where(a => a.AddressFamily == AddressFamily.InterNetwork && !IPAddress.Any.Equals(a))
+                    .ToList();
+                var dhcps = props.DhcpServerAddresses
+                    .Where(a => a.AddressFamily == AddressFamily.InterNetwork && !IPAddress.Any.Equals(a))
+                    .ToList();
+
+                foreach (var ua in props.UnicastAddresses)
+                {
+                    if (ua.Address.AddressFamily != AddressFamily.InterNetwork || ua.IPv4Mask == null) continue;
+                    list.Add(new LocalSubnetBinding(ua.Address, ua.IPv4Mask, iface.NetworkInterfaceType, gateways, dhcps));
+                }
+            }
+            return list;
+        }
+
+        private static bool IsWindowsMobileHotspotEnabled()
+        {
+            try
+            {
+                var profile = Windows.Networking.Connectivity.NetworkInformation.GetInternetConnectionProfile();
+                if (profile == null) return false;
+                var manager = Windows.Networking.NetworkOperators.NetworkOperatorTetheringManager.CreateFromConnectionProfile(profile);
+                return manager?.TetheringOperationalState == Windows.Networking.NetworkOperators.TetheringOperationalState.On;
+            }
+            catch
+            {
+                return false;
+            }
         }
 
         // ─── Minimal HTTP/1.1 Framing Helpers ───────────────────────────────

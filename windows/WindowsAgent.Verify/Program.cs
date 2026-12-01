@@ -39,6 +39,7 @@ public static class Program
             await RunTestAsync("7. PeerServer 4 MB large encrypted upload + ping/pong keepalive heartbeat", () => TestLarge4MbAndHeartbeatAsync(tempDir));
             await RunTestAsync("8. Outbound ClipboardSyncEngine + FileUploader.UploadSingleFileAsync vs PeerServer E2E", () => TestOutboundClipboardAndUploaderVsPeerServerAsync(tempDir));
             await RunTestAsync("9. PeerServer multi-client refcount, plaintext clipboard rejection, /hello & 404 routes", () => TestPeerServerMultiClientAndSecurityRoutesAsync(tempDir));
+            await RunTestAsync("10. Dynamic CIDR subnet & OS gateway hotspot detection (zero hardcoded IPs)", TestDynamicTopologyAndHotspotDetectionAsync);
         }
         finally
         {
@@ -611,6 +612,49 @@ public static class Program
         {
             server.Stop();
         }
+    }
+
+    private static Task TestDynamicTopologyAndHotspotDetectionAsync()
+    {
+        // Loopback never counts as hotspot
+        Assert(!PeerServer.IsHotspotIp("127.0.0.1"), "Loopback must never qualify as hotspot");
+
+        var gw = IPAddress.Parse("10.57.25.176");
+        var clientIp = IPAddress.Parse("10.57.25.42");
+        var mask24 = IPAddress.Parse("255.255.255.0");
+        var clientBindings = new[]
+        {
+            new PeerServer.LocalSubnetBinding(
+                clientIp, mask24,
+                System.Net.NetworkInformation.NetworkInterfaceType.Wireless80211,
+                new[] { gw }, new[] { gw })
+        };
+
+        // Client joined to dynamic Vivo OEM hotspot gateway 10.57.25.176 -> hotspot true for gateway, false for random LAN peer
+        Assert(PeerServer.EvaluateHotspotMatch(gw, clientBindings), "Dynamic gateway peer must match hotspot");
+        Assert(!PeerServer.EvaluateHotspotMatch(IPAddress.Parse("10.57.25.99"), clientBindings), "Shared Wi-Fi LAN sibling must stay encrypted");
+
+        // Windows Wireless80211 AP interface with 0 gateway/DHCP servers on /23 subnet
+        var mask23 = IPAddress.Parse("255.255.254.0");
+        var apBindings = new[]
+        {
+            new PeerServer.LocalSubnetBinding(
+                IPAddress.Parse("172.27.4.1"), mask23,
+                System.Net.NetworkInformation.NetworkInterfaceType.Wireless80211,
+                Array.Empty<IPAddress>(), Array.Empty<IPAddress>())
+        };
+        Assert(PeerServer.EvaluateHotspotMatch(IPAddress.Parse("172.27.5.200"), apBindings), "Peer inside dynamic /23 SoftAP subnet must match");
+        Assert(!PeerServer.EvaluateHotspotMatch(IPAddress.Parse("172.27.6.1"), apBindings), "Peer outside /23 SoftAP subnet must not match");
+
+        // Dynamic CIDR enumeration on /30 produces exact 1 peer host
+        var slash30Hosts = NetworkMonitor.EnumerateSubnetHosts(IPAddress.Parse("10.12.0.2"), IPAddress.Parse("255.255.255.252"));
+        Assert(slash30Hosts.Count == 1 && slash30Hosts[0] == "10.12.0.1", $"Expected [10.12.0.1], got {string.Join(",", slash30Hosts)}");
+
+        // Real /23 enumerates 509 other hosts without truncation (<= maxHosts 512)
+        var slash23Hosts = NetworkMonitor.EnumerateSubnetHosts(IPAddress.Parse("172.27.4.1"), mask23, maxHosts: 512);
+        Assert(slash23Hosts.Count == 509 && slash23Hosts.Contains("172.27.5.200"), $"Expected 509 hosts in /23, got {slash23Hosts.Count}");
+
+        return Task.CompletedTask;
     }
 
     private static Task SendWsTextAsync(ClientWebSocket ws, string text) =>
