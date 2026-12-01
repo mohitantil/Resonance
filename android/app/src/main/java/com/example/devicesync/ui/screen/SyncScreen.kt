@@ -17,6 +17,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import kotlinx.coroutines.launch
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -48,6 +49,8 @@ fun SyncScreen(viewModel: SyncViewModel) {
     var showTrustedDevices by remember { mutableStateOf(false) }
     var showSettings by remember { mutableStateOf(false) }
     var showAvailableDevices by remember { mutableStateOf(false) }
+    val snackbarHostState = remember { SnackbarHostState() }
+    val coroutineScope = rememberCoroutineScope()
 
     // ── Modern Pickers ──
     val photoPickerLauncher = rememberLauncherForActivityResult(
@@ -65,6 +68,19 @@ fun SyncScreen(viewModel: SyncViewModel) {
 
     Scaffold(
         containerColor = SyncColors.Base,
+        snackbarHost = {
+            SnackbarHost(hostState = snackbarHostState) { data ->
+                val isError = data.visuals.actionLabel == "ERROR"
+                Snackbar(
+                    containerColor = SyncColors.Surface1,
+                    contentColor = if (isError) SyncColors.Red else SyncColors.Green,
+                    shape = RoundedCornerShape(10.dp),
+                    modifier = Modifier.padding(12.dp)
+                ) {
+                    Text(data.visuals.message, fontSize = 13.sp, fontWeight = FontWeight.Medium)
+                }
+            }
+        },
         topBar = {
             CenterAlignedTopAppBar(
                 title = {
@@ -367,7 +383,19 @@ fun SyncScreen(viewModel: SyncViewModel) {
                                         enabled = !isConnecting,
                                         onClick = {
                                             viewModel.connectToDiscoveredDevice(device) { ok ->
-                                                if (ok) showAvailableDevices = false
+                                                showAvailableDevices = false
+                                                val msg = if (ok) {
+                                                    "Connected to ${device.name} ✓"
+                                                } else {
+                                                    viewModel.connectError ?: "Could not connect to ${device.name}"
+                                                }
+                                                coroutineScope.launch {
+                                                    snackbarHostState.showSnackbar(
+                                                        message = msg,
+                                                        actionLabel = if (ok) null else "ERROR",
+                                                        duration = SnackbarDuration.Short
+                                                    )
+                                                }
                                             }
                                         }
                                     ) {

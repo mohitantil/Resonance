@@ -23,6 +23,7 @@ public partial class MainWindow : Window
     private readonly ObservableCollection<TrustedDeviceDisplayItem> _trustedDevices = new();
 
     private PeerApprovalRequest? _pendingApproval;
+    private System.Windows.Threading.DispatcherTimer? _snackbarTimer;
 
     private static readonly SolidColorBrush BrushGreen       = CreateFrozenBrush(0xA6, 0xE3, 0xA1);
     private static readonly SolidColorBrush BrushYellow      = CreateFrozenBrush(0xF9, 0xE2, 0xAF);
@@ -122,8 +123,9 @@ public partial class MainWindow : Window
                 var text = Clipboard.GetText();
                 if (!string.IsNullOrEmpty(text))
                 {
-                    await App.SyncEngine.SendClipboardTextAsync(text);
+                    bool sent = await App.SyncEngine.SendClipboardTextAsync(text);
                     RefreshHistory();
+                    ShowSnackbar(sent ? "Sent clipboard to peer ✓" : "No peer connected — saved locally", isSuccess: sent);
                 }
             }
         }
@@ -138,9 +140,10 @@ public partial class MainWindow : Window
         var text = ManualClipboardInput.Text;
         if (!string.IsNullOrWhiteSpace(text))
         {
-            await App.SyncEngine.SendClipboardTextAsync(text);
+            bool sent = await App.SyncEngine.SendClipboardTextAsync(text);
             RefreshHistory();
             ManualClipboardInput.Clear();
+            ShowSnackbar(sent ? "Sent to peer ✓" : "No peer connected — queued locally", isSuccess: sent);
         }
     }
 
@@ -432,6 +435,29 @@ public partial class MainWindow : Window
         }
     }
 
+    private void ShowSnackbar(string message, bool isSuccess = true)
+    {
+        _ = Dispatcher.BeginInvoke(() =>
+        {
+            SnackbarText.Text = message;
+            SnackbarBanner.BorderBrush = isSuccess ? BrushGreen : BrushRed;
+            SnackbarText.Foreground = isSuccess ? BrushGreen : BrushRed;
+            SnackbarBanner.Visibility = Visibility.Visible;
+
+            _snackbarTimer?.Stop();
+            _snackbarTimer = new System.Windows.Threading.DispatcherTimer
+            {
+                Interval = TimeSpan.FromSeconds(3.5)
+            };
+            _snackbarTimer.Tick += (_, _) =>
+            {
+                _snackbarTimer?.Stop();
+                SnackbarBanner.Visibility = Visibility.Collapsed;
+            };
+            _snackbarTimer.Start();
+        });
+    }
+
     // ─── Available Devices Dialog ───────────────────────────────────────
 
     private void DiscoverButton_Click(object sender, RoutedEventArgs e)
@@ -451,6 +477,7 @@ public partial class MainWindow : Window
     {
         _availableDevices.Clear();
         RescanDevicesBtn.IsEnabled = false;
+        ScanningStatusText.Foreground = BrushMuted;
         ScanningStatusText.Text = "Scanning Wi-Fi & hotspot...";
         try
         {
@@ -479,14 +506,24 @@ public partial class MainWindow : Window
         if (sender is Button btn && btn.Tag is string ip)
         {
             btn.IsEnabled = false;
+            var prevContent = btn.Content;
+            btn.Content = "Connecting...";
+            RescanDevicesBtn.IsEnabled = false;
+            ScanningStatusText.Foreground = BrushBlue;
+            ScanningStatusText.Text = $"Connecting to {ip}...";
+
             try
             {
-                var ok = await App.Monitor.ConnectDirectAsync(ip);
-                if (ok) AvailableDevicesOverlay.Visibility = Visibility.Collapsed;
+                var (ok, message) = await App.Monitor.ConnectDirectWithResultAsync(ip);
+                AvailableDevicesOverlay.Visibility = Visibility.Collapsed;
+                OnStatusChanged(StatusText.Text);
+                ShowSnackbar(message, isSuccess: ok);
             }
             finally
             {
+                btn.Content = prevContent;
                 btn.IsEnabled = true;
+                RescanDevicesBtn.IsEnabled = true;
             }
         }
     }
@@ -543,11 +580,10 @@ public partial class MainWindow : Window
 
         try
         {
-            var success = await App.Monitor.ConnectDirectAsync(ip);
-            if (success)
-            {
-                DirectIpOverlay.Visibility = Visibility.Collapsed;
-            }
+            var (success, message) = await App.Monitor.ConnectDirectWithResultAsync(ip);
+            DirectIpOverlay.Visibility = Visibility.Collapsed;
+            OnStatusChanged(StatusText.Text);
+            ShowSnackbar(message, isSuccess: success);
         }
         finally
         {

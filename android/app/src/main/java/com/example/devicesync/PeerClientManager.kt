@@ -241,32 +241,53 @@ class PeerClientManager(
         val discovered = ConcurrentHashMap<String, DiscoveredDevice>()
         val myId = StoragePreferences.getOrCreateDeviceId(context)
 
-        // 1. Run UDP broadcast ping and mDNS (NSD) browse concurrently
-        coroutineScope {
-            val udpTask = async { discoverViaUdpQuick(timeoutMs = 1100) }
-            val nsdTask = async { discoverViaNsd(timeoutMs = 1100) }
-            for (peer in udpTask.await()) discovered[peer.ip] = peer
-            for (peer in nsdTask.await()) discovered[peer.ip] = peer
+        // 0. Include currently connected peer(s) first so live sessions stay intact
+        if (isAuthenticated && !connectedPeerIp.isNullOrBlank()) {
+            val cip = connectedPeerIp!!
+            discovered[cip] = DiscoveredDevice(
+                ip = cip,
+                name = connectedPeerName ?: cip,
+                platform = connectedPeerPlatform ?: "unknown",
+                deviceId = connectedPeerDeviceId ?: "",
+                isHotspot = isHotspotMode
+            )
+        }
+        for (inbound in SyncForegroundService.getConnectedInboundPeers()) {
+            discovered[inbound.ip] = inbound
         }
 
-        // 2. Probe dynamic OS gateways / DHCP servers / last IP + real CIDR subnets
-        val directCandidates = getGatewayCandidates().toMutableSet()
-        directCandidates.addAll(getLocalSubnetIps())
-
-        val sem = Semaphore(24)
+        // 1. Run UDP broadcast ping + mDNS (NSD) browse + dynamic OS gateway/DHCP probes
+        val stage1Direct = getGatewayCandidates()
         coroutineScope {
-            directCandidates
-                .filter { !isLocalIp(it) && !discovered.containsKey(it) }
-                .map { ip ->
-                    async {
-                        sem.withPermit {
-                            val peer = probePeerHello(ip, timeoutMs = 450)
-                            if (peer != null && peer.deviceId != myId) {
-                                discovered[ip] = peer
+            val udpTask = async { discoverViaUdpQuick(timeoutMs = 1000) }
+            val nsdTask = async { discoverViaNsd(timeoutMs = 1000) }
+            val gwTask = async {
+                stage1Direct.filter { !isLocalIp(it) }.map { ip ->
+                    async { probePeerHello(ip, timeoutMs = 800) }
+                }.awaitAll().filterNotNull()
+            }
+            for (peer in udpTask.await()) if (peer.deviceId != myId) discovered[peer.ip] = peer
+            for (peer in nsdTask.await()) if (peer.deviceId != myId) discovered[peer.ip] = peer
+            for (peer in gwTask.await()) if (peer.deviceId != myId) discovered[peer.ip] = peer
+        }
+
+        // 2. Sweep CIDR subnets only if Stage 1 found zero peers (avoids SoftAP SYN storms!)
+        if (discovered.isEmpty()) {
+            val sem = Semaphore(16)
+            coroutineScope {
+                getLocalSubnetIps()
+                    .filter { !isLocalIp(it) && !discovered.containsKey(it) }
+                    .map { ip ->
+                        async {
+                            sem.withPermit {
+                                val peer = probePeerHello(ip, timeoutMs = 450)
+                                if (peer != null && peer.deviceId != myId) {
+                                    discovered[ip] = peer
+                                }
                             }
                         }
-                    }
-                }.awaitAll()
+                    }.awaitAll()
+            }
         }
 
         discovered.values.sortedBy { it.name.lowercase() }
@@ -281,6 +302,11 @@ class PeerClientManager(
         if (manual) {
             manuallyDisconnected = false
             wasRejectedByPeer = false
+        }
+
+        // Already connected & encrypted to this peer — return immediately instead of resetting healthy socket
+        if ((isAuthenticated && connectedPeerIp == ip) || SyncForegroundService.isInboundPeerConnected(ip)) {
+            return true
         }
 
         val peerMeta = probePeerHello(ip, timeoutMs = 1500) ?: run {
@@ -331,7 +357,7 @@ class PeerClientManager(
                     heartbeatJob?.cancel()
                     heartbeatJob = scope.launch(Dispatchers.IO) {
                         while (isActive && client.isOpen) {
-                            delay(30_000L)
+                            delay(25_000L)
                             if (client.isOpen) {
                                 try {
                                     client.sendText("""{"type":"ping"}""")

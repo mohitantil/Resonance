@@ -23,7 +23,7 @@ class SimpleWebSocketClient(
     private val host: String,
     private val port: Int,
     private val path: String = "/sync",
-    private val readTimeoutMs: Int = 75_000
+    private val readTimeoutMs: Int = 120_000
 ) {
     private var socket: Socket? = null
     private var output: OutputStream? = null

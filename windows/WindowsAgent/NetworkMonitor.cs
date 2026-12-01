@@ -34,9 +34,22 @@ namespace WindowsAgent
             Timeout = TimeSpan.FromSeconds(3)
         };
 
+        // Dedicated short-timeout pool so subnet discovery scans never stall direct connections or live transfers
+        private static readonly HttpClient _discoveryHttpClient = new HttpClient(new SocketsHttpHandler
+        {
+            MaxConnectionsPerServer = 2,
+            PooledConnectionLifetime = TimeSpan.FromSeconds(10),
+            ConnectTimeout = TimeSpan.FromMilliseconds(450)
+        })
+        {
+            Timeout = TimeSpan.FromMilliseconds(850)
+        };
+
         private readonly ClipboardSyncEngine _syncEngine;
         private Timer? _retryTimer;
-        private bool _probing = false;
+        private volatile bool _probing = false;
+        private volatile bool _discovering = false;
+        private int _probeCycle = 0;
         private string? _lastConnectedIp = null;
         private volatile bool _manuallyDisconnected = false;
         private int _tieDeferCycles = 0;
@@ -90,7 +103,7 @@ namespace WindowsAgent
 
         public async Task ProbeAndConnectAsync()
         {
-            if (_probing || _syncEngine.IsConnected || _manuallyDisconnected) return;
+            if (_probing || _discovering || _syncEngine.IsConnected || _manuallyDisconnected) return;
             if (App.PeerServer != null && App.PeerServer.ConnectedClientsCount > 0) return;
 
             if (_syncEngine.WasRejectedByPeer)
@@ -107,12 +120,12 @@ namespace WindowsAgent
                 var candidates = await BuildCandidateListAsync();
                 string? foundIp = await ProbeCandidateListAsync(candidates, timeoutMs: 2000);
 
-                if (string.IsNullOrEmpty(foundIp))
+                if (string.IsNullOrEmpty(foundIp) && (++_probeCycle % 3 == 1))
                 {
                     var subnetCandidates = BuildLocalSubnetCandidates(candidates);
                     if (subnetCandidates.Count > 0)
                     {
-                        foundIp = await ProbeCandidateListAsync(subnetCandidates, timeoutMs: 550, maxConcurrency: 32);
+                        foundIp = await ProbeCandidateListAsync(subnetCandidates, timeoutMs: 650, maxConcurrency: 16, useDiscoveryPool: true);
                     }
                 }
 
@@ -148,36 +161,75 @@ namespace WindowsAgent
         }
 
         /// <summary>
-        /// Discovers all reachable peers on the local network (Android or Windows) for manual selection.
+        /// Discovers reachable peers safely without disconnecting active links or flooding hotspot APs when a known peer already answers.
         /// </summary>
         public async Task<List<DiscoveredPeer>> DiscoverPeersAsync()
         {
-            var results = new ConcurrentDictionary<string, DiscoveredPeer>();
-            var candidateIps = new HashSet<string>();
-
-            // 1. Fast UDP beacon discovery
-            var udpIps = await DiscoverViaUdpAsync(timeoutMs: 1000);
-            foreach (var ip in udpIps) candidateIps.Add(ip);
-
-            // 2. Include OS gateways + last IP + fallback hotspot gateways
-            foreach (var ip in await BuildQuickGatewayCandidatesAsync()) candidateIps.Add(ip);
-
-            // 3. Also sweep local subnets quickly if few candidates were found
-            if (udpIps.Count == 0)
+            _discovering = true;
+            try
             {
-                foreach (var ip in BuildLocalSubnetCandidates(candidateIps))
-                    candidateIps.Add(ip);
-            }
+                var results = new ConcurrentDictionary<string, DiscoveredPeer>();
+                var stage1Ips = new HashSet<string>();
 
-            using var sem = new SemaphoreSlim(32);
-            var tasks = candidateIps
+                // 0. Include already-connected outbound/inbound peers immediately so live sessions stay intact
+                if (_syncEngine.IsConnected && !string.IsNullOrEmpty(_syncEngine.ConnectedIp))
+                {
+                    var cip = _syncEngine.ConnectedIp;
+                    stage1Ips.Add(cip);
+                    results[cip] = new DiscoveredPeer(
+                        cip,
+                        _syncEngine.ConnectedPeerName ?? cip,
+                        _syncEngine.ConnectedPeerPlatform ?? "unknown",
+                        _syncEngine.ConnectedPeerDeviceId ?? "",
+                        _syncEngine.IsHotspotMode);
+                }
+                if (App.PeerServer != null)
+                {
+                    foreach (var s in App.PeerServer.GetConnectedPeerSnapshots())
+                    {
+                        stage1Ips.Add(s.Ip);
+                        results[s.Ip] = s;
+                    }
+                }
+
+                // 1. Fast UDP beacon discovery + dynamic OS gateways / DHCP servers / last IP
+                var udpIps = await DiscoverViaUdpAsync(timeoutMs: 900);
+                foreach (var ip in udpIps) stage1Ips.Add(ip);
+                foreach (var ip in await BuildQuickGatewayCandidatesAsync()) stage1Ips.Add(ip);
+
+                await ProbePeersIntoDictionaryAsync(stage1Ips, results, timeoutMs: 1200, maxConcurrency: 8, useDiscoveryPool: false);
+
+                // 2. Only sweep subnet hosts if no active/UDP/gateway peer responded (prevents SoftAP SYN storms!)
+                if (results.IsEmpty)
+                {
+                    var subnetIps = BuildLocalSubnetCandidates(stage1Ips);
+                    await ProbePeersIntoDictionaryAsync(subnetIps, results, timeoutMs: 700, maxConcurrency: 16, useDiscoveryPool: true);
+                }
+
+                return results.Values.OrderBy(p => p.Name).ToList();
+            }
+            finally
+            {
+                _discovering = false;
+            }
+        }
+
+        private async Task ProbePeersIntoDictionaryAsync(
+            IEnumerable<string> ips,
+            ConcurrentDictionary<string, DiscoveredPeer> results,
+            int timeoutMs,
+            int maxConcurrency,
+            bool useDiscoveryPool)
+        {
+            using var sem = new SemaphoreSlim(maxConcurrency);
+            var tasks = ips
                 .Where(ip => !IsLocalIpString(ip))
                 .Select(async ip =>
                 {
                     await sem.WaitAsync().ConfigureAwait(false);
                     try
                     {
-                        var peer = await FetchPeerMetaAsync(ip, 650, CancellationToken.None).ConfigureAwait(false);
+                        var peer = await FetchPeerMetaAsync(ip, timeoutMs, CancellationToken.None, useDiscoveryPool).ConfigureAwait(false);
                         if (peer != null && peer.DeviceId != App.StorageSettings.DeviceId)
                             results[ip] = peer;
                     }
@@ -188,30 +240,81 @@ namespace WindowsAgent
                 }).ToList();
 
             try { await Task.WhenAll(tasks).ConfigureAwait(false); } catch { }
-            return results.Values.OrderBy(p => p.Name).ToList();
         }
 
         public async Task<bool> ConnectDirectAsync(string ip)
         {
-            if (string.IsNullOrWhiteSpace(ip)) return false;
+            var (ok, _) = await ConnectDirectWithResultAsync(ip);
+            return ok;
+        }
+
+        public async Task<(bool Success, string Message)> ConnectDirectWithResultAsync(string ip)
+        {
+            if (string.IsNullOrWhiteSpace(ip))
+                return (false, "Enter a valid IP address");
             ip = ip.Trim();
 
             _manuallyDisconnected = false;
             _tieDeferCycles = 0;
             _syncEngine.ResetRejectionState();
-            StatusChanged?.Invoke($"Connecting to {ip}...");
 
-            var peer = await FetchPeerMetaAsync(ip, 2000, CancellationToken.None);
-            if (peer != null)
+            if (IsLocalIpString(ip))
+                return (false, "Cannot connect to this same PC");
+
+            var peer = await FetchPeerMetaAsync(ip, 2500, CancellationToken.None);
+
+            // Already connected via inbound PeerServer session
+            if (App.PeerServer != null && App.PeerServer.IsPeerConnected(ip, peer?.DeviceId))
             {
-                return await ConnectToAgentAsync(ip, peer);
+                var label = peer?.Name ?? ip;
+                StatusChanged?.Invoke($"Connected ✓ ({label})");
+                return (true, $"Already connected to {label} ✓");
             }
 
-            StatusChanged?.Invoke($"Failed to reach agent at {ip}");
-            return false;
+            // Already connected and encrypted outbound to this exact IP
+            if (_syncEngine.IsConnected && _syncEngine.IsEncrypted && string.Equals(_syncEngine.ConnectedIp, ip, StringComparison.Ordinal))
+            {
+                var label = _syncEngine.ConnectedPeerName ?? peer?.Name ?? ip;
+                StatusChanged?.Invoke($"Connected ✓ ({label})");
+                return (true, $"Already connected to {label} ✓");
+            }
+
+            if (peer == null)
+            {
+                StatusChanged?.Invoke($"Peer unreachable at {ip}:{SignalingPort}");
+                return (false, $"Peer unreachable at {ip}:{SignalingPort} (ensure DeviceSync is open on peer)");
+            }
+
+            if (_syncEngine.IsConnected)
+                await _syncEngine.DisconnectAsync();
+
+            StatusChanged?.Invoke($"Connecting to {peer.Name}...");
+            bool opened = await ConnectToAgentAsync(ip, peer);
+            if (!opened)
+            {
+                var err = _syncEngine.LastConnectError ?? $"Failed to connect to {peer.Name}";
+                StatusChanged?.Invoke(err);
+                return (false, err);
+            }
+
+            // Wait briefly for trusted auto-key-exchange or immediate decline
+            var deadline = DateTime.UtcNow.AddMilliseconds(900);
+            while (!_syncEngine.IsEncrypted && !_syncEngine.WasRejectedByPeer && _syncEngine.IsConnected && DateTime.UtcNow < deadline)
+                await Task.Delay(30);
+
+            if (_syncEngine.WasRejectedByPeer)
+                return (false, $"Connection declined by {peer.Name}");
+
+            if (!_syncEngine.IsConnected)
+                return (false, _syncEngine.LastConnectError ?? $"Connection closed by {peer.Name}");
+
+            var msg = _syncEngine.IsEncrypted
+                ? $"Connected to {peer.Name} ✓"
+                : $"Connecting to {peer.Name} — approve pairing on peer if prompted";
+            return (true, msg);
         }
 
-        private async Task<string?> ProbeCandidateListAsync(List<string> ips, int timeoutMs, int maxConcurrency = 16)
+        private async Task<string?> ProbeCandidateListAsync(List<string> ips, int timeoutMs, int maxConcurrency = 16, bool useDiscoveryPool = false)
         {
             if (ips.Count == 0) return null;
 
@@ -223,7 +326,7 @@ namespace WindowsAgent
                 try { await sem.WaitAsync(cts.Token).ConfigureAwait(false); }
                 catch (OperationCanceledException) { return null; }
 
-                try { return await ProbeIpAsync(ip, timeoutMs, cts.Token).ConfigureAwait(false); }
+                try { return await ProbeIpAsync(ip, timeoutMs, cts.Token, useDiscoveryPool).ConfigureAwait(false); }
                 finally { sem.Release(); }
             }).ToList();
 
@@ -426,13 +529,13 @@ namespace WindowsAgent
             return new IPAddress(broadcast);
         }
 
-        private async Task<string?> ProbeIpAsync(string ip, int timeoutMs, CancellationToken ct)
+        private async Task<string?> ProbeIpAsync(string ip, int timeoutMs, CancellationToken ct, bool useDiscoveryPool = false)
         {
-            var meta = await FetchPeerMetaAsync(ip, timeoutMs, ct).ConfigureAwait(false);
+            var meta = await FetchPeerMetaAsync(ip, timeoutMs, ct, useDiscoveryPool).ConfigureAwait(false);
             return meta != null ? ip : null;
         }
 
-        private async Task<DiscoveredPeer?> FetchPeerMetaAsync(string ip, int timeoutMs, CancellationToken ct)
+        private async Task<DiscoveredPeer?> FetchPeerMetaAsync(string ip, int timeoutMs, CancellationToken ct, bool useDiscoveryPool = false)
         {
             if (IsLocalIpString(ip)) return null;
             try
@@ -440,7 +543,8 @@ namespace WindowsAgent
                 using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
                 linkedCts.CancelAfter(TimeSpan.FromMilliseconds(timeoutMs));
 
-                using var response = await _httpClient.GetAsync($"http://{ip}:{SignalingPort}/hello", linkedCts.Token);
+                var client = useDiscoveryPool ? _discoveryHttpClient : _httpClient;
+                using var response = await client.GetAsync($"http://{ip}:{SignalingPort}/hello", linkedCts.Token);
                 if (!response.IsSuccessStatusCode) return null;
 
                 var body = await response.Content.ReadAsStringAsync(linkedCts.Token);

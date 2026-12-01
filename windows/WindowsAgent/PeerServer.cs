@@ -41,6 +41,7 @@ namespace WindowsAgent
             public string Platform { get; set; } = "unknown";
             public bool IsApproved { get; set; }
             public long LastReceiveTick;
+            public int UnackedWatchdogs;
         }
 
         private class StagedServerTransfer
@@ -89,6 +90,19 @@ namespace WindowsAgent
                 return first == null ? null : $"{first.DeviceName} ({first.RemoteIp})";
             }
         }
+
+        internal bool IsPeerConnected(string ip, string? deviceId = null) =>
+            _sessions.Values.Any(s =>
+                s.IsApproved &&
+                s.Crypto.IsEstablished &&
+                s.WebSocket.State == WebSocketState.Open &&
+                (s.RemoteIp == ip || (!string.IsNullOrEmpty(deviceId) && s.DeviceId == deviceId)));
+
+        internal List<DiscoveredPeer> GetConnectedPeerSnapshots() =>
+            _sessions.Values
+                .Where(s => s.IsApproved && s.Crypto.IsEstablished && s.WebSocket.State == WebSocketState.Open)
+                .Select(s => new DiscoveredPeer(s.RemoteIp, s.DeviceName, s.Platform, s.DeviceId, s.IsHotspot))
+                .ToList();
 
         public PeerServer(ClipboardDatabase db, StorageSettings storageSettings, ClipboardSyncEngine syncEngine, int port = NetworkMonitor.SignalingPort)
         {
@@ -397,13 +411,22 @@ namespace WindowsAgent
             session.Crypto.GenerateKeyPair();
             _sessions[session.SessionId] = session;
 
-            // Watchdog timer closes half-open TCP connections if no frame arrives for > 75s
-            using var watchdog = new Timer(_ =>
+            // Watchdog probes idle connections gently and only aborts after 3 missed live cycles (survives window minimize/OS sleep)
+            using var watchdog = new Timer(async _ =>
             {
-                if (Environment.TickCount64 - Volatile.Read(ref session.LastReceiveTick) > 75_000)
+                if (ws.State != WebSocketState.Open) return;
+                long idleMs = Environment.TickCount64 - Volatile.Read(ref session.LastReceiveTick);
+                if (idleMs > 40_000)
                 {
-                    Debug.WriteLine($"PeerServer: Watchdog timeout on {session.SessionId}");
-                    try { ws.Abort(); } catch { }
+                    int missed = Interlocked.Increment(ref session.UnackedWatchdogs);
+                    if (missed >= 3 && idleMs > 120_000)
+                    {
+                        Debug.WriteLine($"PeerServer: Watchdog timeout on {session.SessionId}");
+                        try { ws.Abort(); } catch { }
+                        return;
+                    }
+                    try { await SendWebSocketTextAsync(session, """{"type":"ping"}"""); }
+                    catch { try { ws.Abort(); } catch { } }
                 }
             }, null, TimeSpan.FromSeconds(30), TimeSpan.FromSeconds(30));
 
@@ -418,6 +441,7 @@ namespace WindowsAgent
                     {
                         result = await ws.ReceiveAsync(new ArraySegment<byte>(buf), ct);
                         Volatile.Write(ref session.LastReceiveTick, Environment.TickCount64);
+                        Interlocked.Exchange(ref session.UnackedWatchdogs, 0);
                         if (result.MessageType == WebSocketMessageType.Close)
                         {
                             try { await ws.CloseOutputAsync(result.CloseStatus ?? WebSocketCloseStatus.NormalClosure, result.CloseStatusDescription ?? "", CancellationToken.None); } catch { }

@@ -575,6 +575,8 @@ public static class Program
             _ = await RecvWsTextAsync(ws2);
 
             Assert(server.ConnectedClientsCount == 2, $"Expected 2 connected peers, got {server.ConnectedClientsCount}");
+            Assert(server.IsPeerConnected("127.0.0.1", "peer-mc-1"), "IsPeerConnected should return true for active peer-mc-1");
+            Assert(server.GetConnectedPeerSnapshots().Count == 2, "GetConnectedPeerSnapshots should return 2 active peers");
 
             // Unencrypted clipboard payload MUST be ignored even on an authenticated WebSocket
             await SendWsTextAsync(ws1, JsonConvert.SerializeObject(new { type = "clipboard", clipboardId = "inj-plain-1", content = "UnencryptedAttack", timestamp = 123L }));

@@ -251,6 +251,7 @@ internal fun collectRuntimeNetworkSnapshot(context: Context?): RuntimeNetworkSna
         runCatching {
             val cm = context.applicationContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
             if (cm != null) {
+                @Suppress("DEPRECATION")
                 for (net in cm.allNetworks) {
                     val caps = cm.getNetworkCapabilities(net)
                     val lp = cm.getLinkProperties(net) ?: continue

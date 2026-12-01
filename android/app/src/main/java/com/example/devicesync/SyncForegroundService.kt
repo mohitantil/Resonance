@@ -30,6 +30,8 @@ import android.os.Build
 
 import android.os.IBinder
 
+import android.os.PowerManager
+
 import android.util.Log
 
 import androidx.core.app.NotificationCompat
@@ -153,6 +155,14 @@ class SyncForegroundService : Service() {
                 else -> null
             }
         }
+
+        fun getConnectedInboundPeers(): List<DiscoveredDevice> =
+            _connectedClients.values
+                .filter { it.isApproved && it.crypto.isEstablished }
+                .map { DiscoveredDevice(ip = it.remoteIp, name = it.deviceName, platform = it.platform, deviceId = it.deviceId, isHotspot = it.isHotspot) }
+
+        fun isInboundPeerConnected(ip: String): Boolean =
+            _connectedClients.values.any { it.isApproved && it.crypto.isEstablished && it.remoteIp == ip }
 
         suspend fun discoverPeers(): List<DiscoveredDevice> = peerClientManager?.discoverPeers() ?: emptyList()
 
@@ -358,6 +368,10 @@ class SyncForegroundService : Service() {
 
     private var multicastLock: WifiManager.MulticastLock? = null
 
+    private var wifiLock: WifiManager.WifiLock? = null
+
+    private var partialWakeLock: PowerManager.WakeLock? = null
+
     private fun acquireMulticastLock() {
 
         try {
@@ -372,11 +386,28 @@ class SyncForegroundService : Service() {
 
             }
 
-            Log.i(TAG, "Wi-Fi MulticastLock acquired for LAN discovery")
+            @Suppress("DEPRECATION")
+            val wifiMode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+            } else {
+                WifiManager.WIFI_MODE_FULL_HIGH_PERF
+            }
+            wifiLock = wifiManager?.createWifiLock(wifiMode, "Resonance:WifiKeepAlive")?.apply {
+                setReferenceCounted(false)
+                acquire()
+            }
+
+            val pm = applicationContext.getSystemService(Context.POWER_SERVICE) as? PowerManager
+            partialWakeLock = pm?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "Resonance:SyncWakeLock")?.apply {
+                setReferenceCounted(false)
+                acquire()
+            }
+
+            Log.i(TAG, "Wi-Fi MulticastLock, WifiLock, and WakeLock acquired for persistent background sync")
 
         } catch (e: Exception) {
 
-            Log.e(TAG, "Failed to acquire MulticastLock", e)
+            Log.e(TAG, "Failed to acquire Multicast/Wake locks", e)
 
         }
 
@@ -470,6 +501,8 @@ class SyncForegroundService : Service() {
         unregisterNsdService()
 
         try { multicastLock?.release(); multicastLock = null } catch (_: Exception) {}
+        try { if (wifiLock?.isHeld == true) wifiLock?.release(); wifiLock = null } catch (_: Exception) {}
+        try { if (partialWakeLock?.isHeld == true) partialWakeLock?.release(); partialWakeLock = null } catch (_: Exception) {}
 
     }
 
@@ -1474,6 +1507,8 @@ class SyncForegroundService : Service() {
                 clientSession.session.send(Frame.Text(pong))
 
             }
+
+            "pong" -> Unit
 
             "files_available" -> Unit
 

@@ -23,6 +23,8 @@ namespace WindowsAgent
         private Timer? _heartbeatTimer;
         private readonly SemaphoreSlim _sendLock = new(1, 1);
         private long _lastReceiveTick;
+        private long _lastPingSentTick;
+        private int _unackedPings;
 
         private volatile string? _lastClipboardContent;
         private string? _pendingOutboundClipboard = null;
@@ -35,6 +37,7 @@ namespace WindowsAgent
         public bool IsEncrypted => _crypto.IsEstablished;
         public SessionCrypto Crypto => _crypto;
         public string? SessionToken { get; private set; }
+        public string? LastConnectError { get; private set; }
         public bool WasRejectedByPeer { get; private set; }
         public bool IsHotspotMode { get; private set; } = true;
         public bool IsConnected => _webSocket?.State == WebSocketState.Open;
@@ -87,6 +90,7 @@ namespace WindowsAgent
         {
             if (_webSocket?.State == WebSocketState.Open) return;
 
+            LastConnectError = null;
             try
             {
                 _heartbeatTimer?.Dispose();
@@ -97,18 +101,27 @@ namespace WindowsAgent
                 var targetIp = _hotspotIp ?? App.StorageSettings?.LastConnectedIp;
                 if (string.IsNullOrEmpty(targetIp))
                 {
+                    LastConnectError = "No peer IP configured";
                     Debug.WriteLine("ClipboardSyncEngine: ConnectAsync aborted - no IP specified.");
                     return;
                 }
 
                 _wsCancellation = new CancellationTokenSource();
                 _webSocket = new ClientWebSocket();
+                _webSocket.Options.KeepAliveInterval = TimeSpan.FromSeconds(20);
 
                 var uri = new Uri($"ws://{targetIp}:{_signalingPort}/sync");
                 StatusChanged?.Invoke("Connecting to peer agent...");
 
-                await _webSocket.ConnectAsync(uri, _wsCancellation.Token);
-                _lastReceiveTick = Environment.TickCount64;
+                using (var connectTimeoutCts = CancellationTokenSource.CreateLinkedTokenSource(_wsCancellation.Token))
+                {
+                    connectTimeoutCts.CancelAfter(TimeSpan.FromSeconds(5));
+                    await _webSocket.ConnectAsync(uri, connectTimeoutCts.Token);
+                }
+
+                Interlocked.Exchange(ref _lastReceiveTick, Environment.TickCount64);
+                Interlocked.Exchange(ref _lastPingSentTick, Environment.TickCount64);
+                Interlocked.Exchange(ref _unackedPings, 0);
                 StatusChanged?.Invoke("Connected ✓");
 
                 await InitiateKeyExchangeAsync();
@@ -118,11 +131,19 @@ namespace WindowsAgent
                 _heartbeatTimer = new Timer(
                     _ => _ = SendHeartbeatAsync(),
                     null,
-                    TimeSpan.FromSeconds(30),
-                    TimeSpan.FromSeconds(30));
+                    TimeSpan.FromSeconds(25),
+                    TimeSpan.FromSeconds(25));
+            }
+            catch (OperationCanceledException)
+            {
+                LastConnectError = $"Connection to {_hotspotIp} timed out";
+                ForceCleanupDeadSocket();
+                StatusChanged?.Invoke(LastConnectError);
             }
             catch (Exception ex)
             {
+                LastConnectError = ex.Message;
+                ForceCleanupDeadSocket();
                 StatusChanged?.Invoke($"Connection failed: {ex.Message}");
                 Debug.WriteLine($"WebSocket connection failed: {ex}");
             }
@@ -266,7 +287,8 @@ namespace WindowsAgent
                         result = await _webSocket.ReceiveAsync(
                             new ArraySegment<byte>(buffer), ct);
 
-                        _lastReceiveTick = Environment.TickCount64;
+                        Interlocked.Exchange(ref _lastReceiveTick, Environment.TickCount64);
+                        Interlocked.Exchange(ref _unackedPings, 0);
 
                         if (result.MessageType == WebSocketMessageType.Close)
                         {
@@ -470,16 +492,25 @@ namespace WindowsAgent
         {
             if (_webSocket?.State != WebSocketState.Open) return;
 
-            if (Environment.TickCount64 - Interlocked.Read(ref _lastReceiveTick) > 75_000)
+            // Only tear down if multiple active ping probes went unanswered after sending — never on a single post-minimize wakeup jump
+            long now = Environment.TickCount64;
+            long lastRecv = Interlocked.Read(ref _lastReceiveTick);
+            long lastPing = Interlocked.Read(ref _lastPingSentTick);
+            if (lastPing > lastRecv && now - lastPing > 15_000)
             {
-                Debug.WriteLine("WebSocket heartbeat timeout (>75s without pong) — resetting socket.");
-                ForceCleanupDeadSocket();
-                StatusChanged?.Invoke("Connection timed out, reconnecting...");
-                return;
+                int missed = Interlocked.Increment(ref _unackedPings);
+                if (missed >= 3 && now - lastRecv > 90_000)
+                {
+                    Debug.WriteLine("WebSocket heartbeat timeout (3 missed pongs) — resetting socket.");
+                    ForceCleanupDeadSocket();
+                    StatusChanged?.Invoke("Connection lost, reconnecting...");
+                    return;
+                }
             }
 
             try
             {
+                Interlocked.Exchange(ref _lastPingSentTick, Environment.TickCount64);
                 var ping = JsonConvert.SerializeObject(new { type = "ping" });
                 await SendRawAsync(ping, throwOnError: true);
             }

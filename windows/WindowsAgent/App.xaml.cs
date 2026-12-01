@@ -2,6 +2,7 @@ using System;
 using System.Diagnostics;
 using System.IO;
 using System.Linq;
+using System.Runtime.InteropServices;
 using System.Threading;
 using System.Windows;
 
@@ -45,6 +46,7 @@ public partial class App : Application
         }
 
         base.OnStartup(e);
+        DisableBackgroundPowerThrottling();
 
         // Wire immediate download on WebSocket file notification
         SyncEngine.FilesAvailableReceived += () =>
@@ -82,5 +84,35 @@ public partial class App : Application
         _ = SyncEngine.DisconnectAsync();
         _instanceMutex?.ReleaseMutex();
         base.OnExit(e);
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct ProcessPowerThrottlingState
+    {
+        public uint Version;
+        public uint ControlMask;
+        public uint StateMask;
+    }
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool SetProcessInformation(
+        IntPtr hProcess,
+        int processInformationClass,
+        ref ProcessPowerThrottlingState processInformation,
+        int processInformationSize);
+
+    private static void DisableBackgroundPowerThrottling()
+    {
+        try
+        {
+            var state = new ProcessPowerThrottlingState
+            {
+                Version = 1,
+                ControlMask = 0x1, // PROCESS_POWER_THROTTLING_EXECUTION_SPEED
+                StateMask = 0x0    // Disable throttling so minimized heartbeats stay accurate
+            };
+            SetProcessInformation(Process.GetCurrentProcess().Handle, 4, ref state, Marshal.SizeOf<ProcessPowerThrottlingState>());
+        }
+        catch { }
     }
 }
