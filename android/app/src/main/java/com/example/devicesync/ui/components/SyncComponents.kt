@@ -3,10 +3,13 @@ package com.example.devicesync.ui.components
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.*
+import androidx.compose.material.icons.automirrored.filled.HelpOutline
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.automirrored.filled.OpenInNew
 import androidx.compose.material3.*
@@ -582,5 +585,241 @@ fun StatusMessage(
             fontSize = 13.sp,
             modifier = modifier.padding(start = 4.dp)
         )
+    }
+}
+
+@Composable
+fun NotificationMirroringSettingsSection(
+    ownFingerprint: String,
+    permissionGranted: Boolean,
+    listenerBound: Boolean,
+    mirroringEnabled: Boolean,
+    mirrorAllApps: Boolean,
+    onToggleMirroring: (Boolean) -> Unit,
+    onToggleMirrorAll: (Boolean) -> Unit,
+    onOpenPermissionSettings: () -> Unit,
+    onOpenAppInfo: () -> Unit,
+    onOpenAppsPicker: () -> Unit,
+    onSendTestNotification: () -> Unit
+) {
+    val (statusLabel, statusColor) = when {
+        permissionGranted && listenerBound -> "Active ✓" to SyncColors.Green
+        permissionGranted -> "Enabled (reconnecting listener)" to SyncColors.Yellow
+        else -> "Permission Disabled" to SyncColors.Red
+    }
+
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        HorizontalDivider(color = SyncColors.Surface1)
+        Text("Device Identity Fingerprint", color = SyncColors.Subtext, fontSize = 12.sp)
+        Text(
+            text = ownFingerprint,
+            color = SyncColors.Yellow,
+            fontWeight = FontWeight.SemiBold,
+            fontSize = 13.sp
+        )
+
+        HorizontalDivider(color = SyncColors.Surface1)
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text("Notification Mirroring", color = SyncColors.Text, fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
+                Text(statusLabel, color = statusColor, fontSize = 11.sp)
+            }
+            Switch(
+                checked = mirroringEnabled,
+                onCheckedChange = onToggleMirroring
+            )
+        }
+
+        if (!permissionGranted) {
+            Text(
+                text = "On Android 13+, first open Notification Access, then return via App Info (3-dot menu -> Allow restricted settings).",
+                color = SyncColors.Subtext,
+                fontSize = 11.sp
+            )
+        }
+
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+            OutlinedButton(
+                onClick = onOpenPermissionSettings,
+                modifier = Modifier.weight(1f),
+                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp)
+            ) {
+                Text("Notification Access", fontSize = 11.sp, color = SyncColors.Blue, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
+            OutlinedButton(
+                onClick = onOpenAppInfo,
+                modifier = Modifier.weight(1f),
+                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp)
+            ) {
+                Text("App Info", fontSize = 11.sp, color = SyncColors.Peach, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
+        }
+
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text("Mirror All Apps", color = SyncColors.Text, fontSize = 13.sp)
+                Text("Off = Messages, Email & Calls only", color = SyncColors.Subtext, fontSize = 11.sp)
+            }
+            Switch(
+                checked = mirrorAllApps,
+                onCheckedChange = onToggleMirrorAll
+            )
+        }
+
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+            OutlinedButton(
+                onClick = onOpenAppsPicker,
+                modifier = Modifier.weight(1f),
+                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp)
+            ) {
+                Text("Mirrored Apps", fontSize = 11.sp, color = SyncColors.Mauve, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
+            /* Safely commented out for release UI; keep helper/wiring intact for future diagnostics:
+            OutlinedButton(
+                onClick = onSendTestNotification,
+                modifier = Modifier.weight(1f),
+                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp)
+            ) {
+                Text("Send Test Alert", fontSize = 11.sp, color = SyncColors.Green, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
+            */
+        }
+    }
+}
+
+@Composable
+fun HelpGuideDialog(onDismiss: () -> Unit) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = SyncColors.Base,
+        title = {
+            Column {
+                Text(
+                    text = "❓ DeviceSync User Guide",
+                    color = SyncColors.Text,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 16.sp
+                )
+                Text(
+                    text = "What DeviceSync can do and how to send files quickly.",
+                    color = SyncColors.Subtext,
+                    fontSize = 11.sp
+                )
+            }
+        },
+        text = {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = 430.dp)
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                HelpGuideSection(
+                    title = "⚡ Quick Share & Right-Click Send",
+                    accentColor = SyncColors.Mauve,
+                    lines = listOf(
+                        "1. On Android, tap Share in any app (Gallery, Files, or Browser).",
+                        "2. Choose Send to PC (DeviceSync) to queue one or multiple files right away.",
+                        "3. On Windows, click '⚡ Add to Right-Click Menu' once, then right-click any file or folder → Send to → Send via DeviceSync.",
+                        "4. You can also tap Photos & Videos or Documents here, or drag and drop files onto the Windows app."
+                    )
+                )
+                HelpGuideSection(
+                    title = "📶 File Size Limits by Network",
+                    accentColor = SyncColors.Green,
+                    lines = listOf(
+                        "• Direct Mobile Hotspot (Up to 15 GB per file): Connect via phone hotspot for top speed on large videos and archives.",
+                        "• Shared Wi-Fi Network (Up to 5 GB per file): Great for daily files on the same Wi-Fi, with a hotspot suggestion above 500 MB."
+                    )
+                )
+                HelpGuideSection(
+                    title = "🔗 Connecting Devices",
+                    accentColor = SyncColors.Blue,
+                    lines = listOf(
+                        "• Connects your Android phone and Windows PC directly over hotspot or shared Wi-Fi without cloud storage or internet.",
+                        "• Discovers nearby devices automatically and reconnects smoothly with peers you have already approved."
+                    )
+                )
+                HelpGuideSection(
+                    title = "📁 File Transfers & Storage",
+                    accentColor = SyncColors.Peach,
+                    lines = listOf(
+                        "• Sends and receives photos, videos, documents, and folders in both directions with live progress.",
+                        "• Lets you open received files directly from Transfer Activity and customize your save folder anytime."
+                    )
+                )
+                HelpGuideSection(
+                    title = "📋 Clipboard Sync",
+                    accentColor = SyncColors.Yellow,
+                    lines = listOf(
+                        "• Syncs copied text and links seamlessly between your phone and PC whenever both devices are connected.",
+                        "• Keeps recent copied snippets in history so you can copy an older entry again with a single tap."
+                    )
+                )
+                HelpGuideSection(
+                    title = "🔔 Notification Mirroring (Phone → PC)",
+                    accentColor = SyncColors.Mauve,
+                    lines = listOf(
+                        "• Shows new phone notifications on your Windows desktop as clean, read-only system pop-ups.",
+                        "• Lets you pause mirroring anytime, pick which apps mirror alerts, and copy alert text on your PC."
+                    )
+                )
+                HelpGuideSection(
+                    title = "🛡️ Controls & Privacy",
+                    accentColor = SyncColors.Green,
+                    lines = listOf(
+                        "• Lets you review and revoke remembered devices or customize device names anytime in Settings.",
+                        "• Automatically clears mirrored session alerts from your PC when the desktop app closes."
+                    )
+                )
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onDismiss) {
+                Text("Got It", color = SyncColors.Mauve, fontWeight = FontWeight.SemiBold)
+            }
+        }
+    )
+}
+
+@Composable
+private fun HelpGuideSection(
+    title: String,
+    accentColor: Color,
+    lines: List<String>
+) {
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(10.dp),
+        colors = CardDefaults.cardColors(containerColor = SyncColors.Surface0)
+    ) {
+        Column(
+            modifier = Modifier.padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp)
+        ) {
+            Text(
+                text = title,
+                color = accentColor,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.Bold
+            )
+            lines.forEach { line ->
+                Text(
+                    text = line,
+                    color = SyncColors.Text,
+                    fontSize = 11.sp,
+                    lineHeight = 16.sp
+                )
+            }
+        }
     }
 }

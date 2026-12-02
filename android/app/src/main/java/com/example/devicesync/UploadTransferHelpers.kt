@@ -25,9 +25,18 @@ internal sealed class UploadEncryptionValidation {
     data class Invalid(val statusCode: Int, val errorMessage: String) : UploadEncryptionValidation()
 }
 
+private fun formatLimitExceededMessage(maxTransferBytes: Long): String {
+    val oneGb = 1024L * 1024L * 1024L
+    return if (maxTransferBytes > 0L && maxTransferBytes % oneGb == 0L) {
+        "file exceeds ${maxTransferBytes / oneGb}GB limit"
+    } else {
+        "file exceeds transfer limit"
+    }
+}
+
 internal fun validateUploadFileSize(
     rawHeader: String?,
-    maxTransferBytes: Long = FileTransferManager.MAX_TRANSFER_BYTES
+    maxTransferBytes: Long = FileTransferManager.MAX_WIFI_TRANSFER_BYTES
 ): UploadSizeValidation {
     if (rawHeader.isNullOrBlank()) {
         return UploadSizeValidation.Invalid(411, "X-File-Size header is required")
@@ -38,7 +47,7 @@ internal fun validateUploadFileSize(
         return UploadSizeValidation.Invalid(400, "X-File-Size must be greater than 0")
     }
     if (parsed > maxTransferBytes) {
-        return UploadSizeValidation.Invalid(413, "file exceeds 5GB limit")
+        return UploadSizeValidation.Invalid(413, formatLimitExceededMessage(maxTransferBytes))
     }
     return UploadSizeValidation.Valid(parsed)
 }
@@ -65,7 +74,7 @@ internal fun copyStreamBounded(
     input: InputStream,
     output: OutputStream,
     expectedSize: Long,
-    maxTransferBytes: Long = FileTransferManager.MAX_TRANSFER_BYTES,
+    maxTransferBytes: Long = FileTransferManager.MAX_WIFI_TRANSFER_BYTES,
     bufferSize: Int = 64 * 1024,
     requireExactSize: Boolean = true,
     onBytesCopied: (Long) -> Unit = {}
@@ -74,7 +83,7 @@ internal fun copyStreamBounded(
         throw UploadBoundsException(400, "X-File-Size must be greater than 0")
     }
     if (expectedSize > maxTransferBytes) {
-        throw UploadBoundsException(413, "file exceeds 5GB limit")
+        throw UploadBoundsException(413, formatLimitExceededMessage(maxTransferBytes))
     }
 
     val hardCap = if (expectedSize > 0L) minOf(expectedSize, maxTransferBytes) else maxTransferBytes

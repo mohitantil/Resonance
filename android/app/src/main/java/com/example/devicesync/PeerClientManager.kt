@@ -4,6 +4,8 @@ import android.content.Context
 import android.net.nsd.NsdManager
 import android.net.nsd.NsdServiceInfo
 import android.util.Log
+import com.example.devicesync.crypto.PeerTrustEvaluator
+import com.example.devicesync.crypto.PeerTrustOutcome
 import com.example.devicesync.crypto.SessionCrypto
 import com.example.devicesync.data.StoragePreferences
 import com.example.devicesync.data.TransferRepository
@@ -66,20 +68,29 @@ class PeerClientManager(
     private val onClipboardPayload: suspend (clipboardId: String, source: String, senderDeviceId: String?, senderName: String?, content: String) -> Unit,
     private val onNotificationUpdate: (String) -> Unit,
     private val onFileReceivedNotify: (fileName: String, uri: android.net.Uri, mimeType: String, peerName: String) -> Unit,
+    private val requestApproval: suspend (sessionId: String, deviceId: String, deviceName: String, platform: String, fingerprint: String) -> Boolean,
+    private val onCancelApproval: (sessionId: String) -> Unit = {},
     private val onStateChanged: () -> Unit
 ) {
     companion object {
         private const val TAG = "PeerClient"
         private const val PORT = 7777
+        private const val MAX_ICON_PKGS_PER_SESSION = 50
     }
 
     private val gson = Gson()
     private val crypto = SessionCrypto()
     private val activeDownloadTokens = Collections.synchronizedSet(HashSet<String>())
+    private val sentIconPackages = LinkedHashSet<String>()
+    private val connectionEpoch = java.util.concurrent.atomic.AtomicLong(0L)
 
     @Volatile private var wsClient: SimpleWebSocketClient? = null
     @Volatile private var wsJob: Job? = null
     @Volatile private var heartbeatJob: Job? = null
+    @Volatile private var approvalInFlight: Boolean = false
+    @Volatile private var activeApprovalSessionId: String? = null
+    @Volatile var isApproved: Boolean = false
+        private set
     @Volatile var sessionToken: String? = null
         private set
     @Volatile var connectedPeerIp: String? = null
@@ -106,7 +117,31 @@ class PeerClientManager(
         get() = wsClient?.isOpen == true
 
     val isAuthenticated: Boolean
-        get() = isConnected && crypto.isEstablished && !sessionToken.isNullOrBlank()
+        get() = isConnected && isApproved && crypto.isEstablished && !sessionToken.isNullOrBlank()
+
+    fun hasSentIconPackage(pkg: String): Boolean {
+        if (pkg.isBlank()) return true
+        synchronized(sentIconPackages) {
+            if (sentIconPackages.remove(pkg)) {
+                sentIconPackages.add(pkg)
+                return true
+            }
+            return false
+        }
+    }
+
+    fun markIconPackageSent(pkg: String) {
+        if (pkg.isBlank()) return
+        synchronized(sentIconPackages) {
+            if (!sentIconPackages.contains(pkg)) {
+                while (sentIconPackages.size >= MAX_ICON_PKGS_PER_SESSION) {
+                    val eldest = sentIconPackages.iterator().next()
+                    sentIconPackages.remove(eldest)
+                }
+                sentIconPackages.add(pkg)
+            }
+        }
+    }
 
     suspend fun probePeerHello(ip: String, timeoutMs: Int = 1200): DiscoveredDevice? = withContext(Dispatchers.IO) {
         if (isLocalIp(ip)) return@withContext null
@@ -334,6 +369,7 @@ class PeerClientManager(
         )
         StoragePreferences.setLastPeerIp(context, ip)
 
+        val myEpoch = connectionEpoch.incrementAndGet()
         val client = SimpleWebSocketClient(host = ip, port = PORT, path = "/sync")
         wsClient = client
 
@@ -343,12 +379,24 @@ class PeerClientManager(
             client.connectAndRun(
                 onOpen = {
                     crypto.generateKeyPair()
+                    val ephPub = crypto.getPublicKeyBase64()
+                    val (idPub, idPriv) = StoragePreferences.getOrCreateIdentityKeyPair(context)
+                    val devName = StoragePreferences.getDeviceName(context)
+                    val transcript = SessionCrypto.buildKeyExchangeTranscript(
+                        deviceId = myId,
+                        platform = "android",
+                        identityPubKey = idPub,
+                        ephPubKey = ephPub
+                    )
+                    val keySig = SessionCrypto.signTranscript(idPriv, transcript)
                     val hello = gson.toJson(
                         mapOf(
                             "type" to "key_exchange",
-                            "pubKey" to crypto.getPublicKeyBase64(),
+                            "pubKey" to ephPub,
+                            "identityPubKey" to idPub,
+                            "keySig" to keySig,
                             "deviceId" to myId,
-                            "deviceName" to StoragePreferences.getDeviceName(context),
+                            "deviceName" to devName,
                             "platform" to "android"
                         )
                     )
@@ -369,22 +417,22 @@ class PeerClientManager(
                     }
                 },
                 onTextMessage = { raw ->
-                    handleIncomingWsText(raw, authSignal)
+                    handleIncomingWsText(raw, authSignal, client, myEpoch)
                 },
                 onClosed = { code, reason ->
-                    if (code == 1008) {
+                    if (code == 1008 && connectionEpoch.get() == myEpoch) {
                         wasRejectedByPeer = true
-                        lastConnectError = "Connection declined on peer"
+                        if (lastConnectError.isNullOrBlank()) lastConnectError = "Connection declined on peer"
                     } else if (!authSignal.isCompleted) {
                         lastConnectError = reason.ifBlank { "WebSocket closed ($code)" }
                     }
                     if (!authSignal.isCompleted) authSignal.complete(false)
-                    cleanupAfterSocketClose()
+                    cleanupAfterSocketClose(myEpoch, client)
                 }
             )
         }
 
-        val ok = kotlinx.coroutines.withTimeoutOrNull(65_000L) { authSignal.await() }
+        val ok = kotlinx.coroutines.withTimeoutOrNull(130_000L) { authSignal.await() }
         if (ok == null) lastConnectError = "Timed out waiting for peer approval"
         return ok == true
     }
@@ -402,24 +450,51 @@ class PeerClientManager(
     }
 
     private suspend fun disconnectInternal(manual: Boolean) {
+        connectionEpoch.incrementAndGet()
         if (manual) manuallyDisconnected = true
         heartbeatJob?.cancel()
         heartbeatJob = null
         val client = wsClient
         wsClient = null
         try { client?.close(1000, if (manual) "Manual disconnect" else "Switching connection") } catch (_: Exception) {}
-        wsJob?.cancel()
+        val oldJob = wsJob
         wsJob = null
+        oldJob?.cancel()
+        try { oldJob?.join() } catch (_: Exception) {}
         cleanupAfterSocketClose()
     }
 
-    private fun cleanupAfterSocketClose() {
+    private fun cleanupAfterSocketClose(expectedEpoch: Long? = null, expectedClient: SimpleWebSocketClient? = null) {
+        if (expectedEpoch != null && connectionEpoch.get() != expectedEpoch) return
+        if (expectedClient != null && wsClient != null && wsClient !== expectedClient) return
+
         heartbeatJob?.cancel()
         heartbeatJob = null
+        isApproved = false
+        approvalInFlight = false
+        activeApprovalSessionId?.let { sid ->
+            activeApprovalSessionId = null
+            onCancelApproval(sid)
+        }
         sessionToken = null
+        connectedPeerDeviceId = null
         crypto.reset()
+        synchronized(sentIconPackages) { sentIconPackages.clear() }
         _connectedPeerLabel.value = null
         onStateChanged()
+    }
+
+    private suspend fun closePolicyViolation(reason: String, expectedEpoch: Long, expectedClient: SimpleWebSocketClient) {
+        if (connectionEpoch.get() != expectedEpoch || wsClient !== expectedClient) return
+        wasRejectedByPeer = true
+        lastConnectError = reason
+        isApproved = false
+        approvalInFlight = false
+        heartbeatJob?.cancel()
+        heartbeatJob = null
+        wsClient = null
+        try { expectedClient.close(1008, reason) } catch (_: Exception) {}
+        cleanupAfterSocketClose(expectedEpoch, expectedClient)
     }
 
     suspend fun sendEncryptedPayload(innerJson: String): Boolean {
@@ -452,11 +527,14 @@ class PeerClientManager(
 
         var conn: HttpURLConnection? = null
         var succeeded = false
+        val lastProgressAtMs = java.util.concurrent.atomic.AtomicLong(System.currentTimeMillis())
+        val timeoutReasonRef = java.util.concurrent.atomic.AtomicReference<String?>(null)
+        var watchdogJob: Job? = null
         try {
             onNotificationUpdate("Sending: ${info.fileName}...")
             conn = (URL("http://$ip:$PORT/upload").openConnection() as HttpURLConnection).apply {
-                connectTimeout = 10_000
-                readTimeout = 4 * 3600 * 1000
+                connectTimeout = FileTransferManager.TRANSFER_CONNECT_TIMEOUT_MS
+                readTimeout = FileTransferManager.TRANSFER_STALL_TIMEOUT_MS
                 requestMethod = "POST"
                 doOutput = true
                 setRequestProperty("Authorization", "Bearer $token")
@@ -471,6 +549,9 @@ class PeerClientManager(
                     setFixedLengthStreamingMode(info.size)
                 }
             }
+            watchdogJob = launchTransferWatchdog(info.size, lastProgressAtMs, timeoutReasonRef) {
+                try { conn.disconnect() } catch (_: Exception) { }
+            }
 
             var lastNotifiedPct = -1
             var lastNotifiedTimeMs = 0L
@@ -478,6 +559,7 @@ class PeerClientManager(
             FileTransferManager.openStream(context, info.token)?.use { inputStream ->
                 BufferedOutputStream(conn.outputStream, 64 * 1024).use { outStream ->
                     val onProgress: (Long) -> Unit = { sent ->
+                        lastProgressAtMs.set(System.currentTimeMillis())
                         FileTransferManager.updateProgress(info.token, info.fileName, sent, info.size, "in_progress")
                         if (info.size > 0L) {
                             val pct = ((sent * 100L) / info.size).toInt().coerceIn(0, 100)
@@ -506,12 +588,22 @@ class PeerClientManager(
             } ?: throw IllegalStateException("Cannot open input stream for ${info.fileName}")
 
             succeeded = conn.responseCode in 200..299
-            onNotificationUpdate(if (succeeded) "Sent: ${info.fileName} ✓" else "Send failed: ${info.fileName}")
+            if (succeeded) {
+                onNotificationUpdate("Sent: ${info.fileName} ✓")
+            } else {
+                val failMsg = "Send failed (HTTP ${conn.responseCode}): ${info.fileName}"
+                onNotificationUpdate(failMsg)
+                FileTransferManager.reportTransferFailure(failMsg)
+            }
         } catch (e: Exception) {
             Log.e(TAG, "Outbound upload error for ${info.fileName}", e)
-            onNotificationUpdate("Send failed: ${info.fileName}")
+            val reason = describeTransferFailure(e, timeoutReasonRef.get())
+            val failMsg = "Send failed ($reason): ${info.fileName}"
+            onNotificationUpdate(failMsg)
+            FileTransferManager.reportTransferFailure(failMsg)
             succeeded = false
         } finally {
+            watchdogJob?.cancel()
             conn?.disconnect()
             FileTransferManager.markTransferFinished(context, info.token, success = succeeded)
         }
@@ -564,7 +656,8 @@ class PeerClientManager(
         mimeType: String,
         fileSize: Long
     ) {
-        if (fileSize < 0L || fileSize > FileTransferManager.MAX_TRANSFER_BYTES) return
+        val maxForNetwork = FileTransferManager.maxTransferBytesForNetwork(isHotspotMode)
+        if (fileSize < 0L || fileSize > maxForNetwork) return
         val cleanName = java.io.File(fileName).name.replace(Regex("[\\\\/:*?\"<>|]"), "_")
         val destination = StoragePreferences.openDestinationStream(context, cleanName, mimeType) ?: return
 
@@ -584,22 +677,29 @@ class PeerClientManager(
         var succeeded = false
         var lastNotifiedPct = -1
         var lastNotifiedTimeMs = 0L
+        val lastProgressAtMs = java.util.concurrent.atomic.AtomicLong(System.currentTimeMillis())
+        val timeoutReasonRef = java.util.concurrent.atomic.AtomicReference<String?>(null)
+        var watchdogJob: Job? = null
 
         try {
             conn = (URL("http://$ip:$PORT/transfer/$transferToken").openConnection() as HttpURLConnection).apply {
-                connectTimeout = 10_000
-                readTimeout = 4 * 3600 * 1000
+                connectTimeout = FileTransferManager.TRANSFER_CONNECT_TIMEOUT_MS
+                readTimeout = FileTransferManager.TRANSFER_STALL_TIMEOUT_MS
                 requestMethod = "GET"
                 setRequestProperty("Authorization", "Bearer $authToken")
+            }
+            watchdogJob = launchTransferWatchdog(fileSize, lastProgressAtMs, timeoutReasonRef) {
+                try { conn.disconnect() } catch (_: Exception) { }
             }
             if (conn.responseCode != 200) throw IOException("HTTP ${conn.responseCode}")
 
             val encMode = conn.getHeaderField("X-Encryption-Mode") ?: "NONE"
-            val maxAllowed = if (fileSize > 0L) fileSize else FileTransferManager.MAX_TRANSFER_BYTES
+            val maxAllowed = if (fileSize > 0L) minOf(fileSize, maxForNetwork) else maxForNetwork
 
             val totalRead = destination.outputStream.use { outStream ->
                 BufferedInputStream(conn.inputStream, 64 * 1024).use { netIn ->
                     val onProgress: (Long) -> Unit = { received ->
+                        lastProgressAtMs.set(System.currentTimeMillis())
                         FileTransferManager.updateProgress(transferToken, cleanName, received, fileSize, "in_progress")
                         if (fileSize > 0L) {
                             val pct = ((received * 100L) / fileSize).toInt().coerceIn(0, 100)
@@ -614,10 +714,14 @@ class PeerClientManager(
                     if (encMode == "CHUNKED_AES_GCM") {
                         crypto.decryptStreamChunked(netIn, outStream, maxPlainBytes = maxAllowed, onBytesProcessed = onProgress)
                     } else {
+                        if (!isHotspotMode) {
+                            throw SecurityException("Refusing unencrypted download on Wi-Fi LAN (X-Encryption-Mode=$encMode)")
+                        }
                         copyStreamBounded(
                             input = netIn,
                             output = outStream,
                             expectedSize = fileSize,
+                            maxTransferBytes = maxForNetwork,
                             requireExactSize = fileSize > 0L,
                             onBytesCopied = onProgress
                         )
@@ -640,11 +744,47 @@ class PeerClientManager(
             StoragePreferences.deleteDestination(context, destination)
             FileTransferManager.updateProgress(transferToken, cleanName, 0L, fileSize, "failed")
             transferRepo.updateTransferStatus(transferToken, "failed", null)
-            onNotificationUpdate("Receive failed: $cleanName")
+            val reason = describeTransferFailure(e, timeoutReasonRef.get())
+            val failMsg = "Receive failed ($reason): $cleanName"
+            onNotificationUpdate(failMsg)
+            FileTransferManager.reportTransferFailure(failMsg)
         } finally {
+            watchdogJob?.cancel()
             conn?.disconnect()
             sendDeleteAck(ip, authToken, transferToken, if (succeeded) "completed" else "failed")
         }
+    }
+
+    private fun launchTransferWatchdog(
+        fileSize: Long,
+        lastProgressAtMs: java.util.concurrent.atomic.AtomicLong,
+        timeoutReasonRef: java.util.concurrent.atomic.AtomicReference<String?>,
+        onTimeout: () -> Unit
+    ): Job {
+        val deadlineMs = System.currentTimeMillis() + FileTransferManager.computeTransferTimeoutMs(fileSize)
+        return scope.launch(Dispatchers.IO) {
+            while (isActive) {
+                delay(5_000L)
+                val now = System.currentTimeMillis()
+                if (now > deadlineMs) {
+                    timeoutReasonRef.compareAndSet(null, "timed out")
+                    onTimeout()
+                    break
+                }
+                if (now - lastProgressAtMs.get() > FileTransferManager.TRANSFER_STALL_TIMEOUT_MS.toLong()) {
+                    timeoutReasonRef.compareAndSet(null, "stalled (no progress for 45s)")
+                    onTimeout()
+                    break
+                }
+            }
+        }
+    }
+
+    private fun describeTransferFailure(e: Exception, timeoutReason: String?): String = when {
+        timeoutReason != null -> timeoutReason
+        e is java.net.SocketTimeoutException -> "stalled (no response)"
+        e is SecurityException -> "security check failed"
+        else -> "network error"
     }
 
     private fun sendDeleteAck(ip: String, authToken: String, token: String, status: String) {
@@ -666,8 +806,12 @@ class PeerClientManager(
     private suspend fun handleIncomingWsText(
         rawJson: String,
         authSignal: kotlinx.coroutines.CompletableDeferred<Boolean>,
+        client: SimpleWebSocketClient,
+        epoch: Long,
         isDecrypted: Boolean = false
     ) {
+        if (connectionEpoch.get() != epoch || wsClient !== client) return
+
         val obj = try {
             JsonParser.parseString(rawJson).asJsonObject
         } catch (_: Exception) {
@@ -676,37 +820,87 @@ class PeerClientManager(
 
         when (obj.get("type")?.asString) {
             "key_exchange" -> {
-                val remotePub = obj.get("pubKey")?.asString ?: return
-                val tok = obj.get("sessionToken")?.asString ?: return
-                val netMode = obj.get("networkMode")?.asString ?: "SHARED_WIFI_LAN"
-                val devId = obj.get("deviceId")?.asString ?: connectedPeerDeviceId ?: ""
+                if (isDecrypted || isApproved || crypto.isEstablished || approvalInFlight) return
+
+                val remotePub = obj.get("pubKey")?.asString ?: ""
+                val tok = obj.get("sessionToken")?.asString
+                val netMode = (obj.get("networkMode")?.asString ?: "").trim()
+                val devId = (obj.get("deviceId")?.asString ?: connectedPeerDeviceId ?: "").trim()
                 val devName = obj.get("deviceName")?.asString ?: connectedPeerName ?: connectedPeerIp ?: "Peer"
                 val plat = obj.get("platform")?.asString ?: connectedPeerPlatform ?: "unknown"
+                val identityPubKey = obj.get("identityPubKey")?.asString ?: ""
+                val keySig = obj.get("keySig")?.asString ?: ""
 
-                crypto.deriveSharedSecret(remotePub)
-                sessionToken = tok
-                isHotspotMode = netMode != "SHARED_WIFI_LAN"
-                if (devId.isNotEmpty()) connectedPeerDeviceId = devId
-                connectedPeerName = devName
-                connectedPeerPlatform = plat
-
-                if (devId.isNotEmpty()) {
-                    trustedDeviceDao.insert(TrustedDevice(deviceId = devId, deviceName = devName, approvedAt = System.currentTimeMillis()))
+                if (tok.isNullOrBlank()) {
+                    scope.launch { closePolicyViolation("Missing session token", epoch, client) }
+                    if (!authSignal.isCompleted) authSignal.complete(false)
+                    return
                 }
 
-                _connectedPeerLabel.value = "$devName (${connectedPeerIp ?: ""})"
-                if (!authSignal.isCompleted) authSignal.complete(true)
-                onNotificationUpdate("🔒 Connected to $devName")
-                onStateChanged()
+                if (netMode != "HOTSPOT_DIRECT" && netMode != "SHARED_WIFI_LAN") {
+                    scope.launch { closePolicyViolation("Missing or invalid networkMode", epoch, client) }
+                    if (!authSignal.isCompleted) authSignal.complete(false)
+                    return
+                }
 
-                fetchAndDownloadPendingTransfers()
+                val pinned = if (devId.isNotEmpty()) trustedDeviceDao.getById(devId) else null
+                when (val outcome = PeerTrustEvaluator.evaluateKeyExchange(
+                    deviceId = devId,
+                    platform = plat,
+                    ephPubKey = remotePub,
+                    identityPubKey = identityPubKey,
+                    keySig = keySig,
+                    networkMode = netMode,
+                    pinnedRecord = pinned
+                )) {
+                    is PeerTrustOutcome.Rejected -> {
+                        scope.launch { closePolicyViolation(outcome.reason, epoch, client) }
+                        if (!authSignal.isCompleted) authSignal.complete(false)
+                        return
+                    }
+                    is PeerTrustOutcome.Trusted -> {
+                        completeOutboundKeyExchange(devId, devName, outcome.normalizedPlatform, identityPubKey, remotePub, tok, netMode, authSignal, client, epoch)
+                    }
+                    is PeerTrustOutcome.NeedsApproval -> {
+                        approvalInFlight = true
+                        val sid = "outbound_${connectedPeerIp ?: devId}_$epoch"
+                        activeApprovalSessionId = sid
+                        scope.launch {
+                            try {
+                                val approved = requestApproval(sid, devId, devName, outcome.normalizedPlatform, outcome.fingerprint)
+                                if (connectionEpoch.get() != epoch || wsClient !== client || !client.isOpen) {
+                                    if (!authSignal.isCompleted) authSignal.complete(false)
+                                    return@launch
+                                }
+                                if (!approved) {
+                                    closePolicyViolation("Declined by user", epoch, client)
+                                    if (!authSignal.isCompleted) authSignal.complete(false)
+                                    return@launch
+                                }
+                                completeOutboundKeyExchange(devId, devName, outcome.normalizedPlatform, identityPubKey, remotePub, tok, netMode, authSignal, client, epoch)
+                            } finally {
+                                if (activeApprovalSessionId == sid) activeApprovalSessionId = null
+                                approvalInFlight = false
+                            }
+                        }
+                    }
+                }
             }
 
             "encrypted" -> {
-                if (!isAuthenticated) return
+                if (isDecrypted || !isAuthenticated) return
                 val enc = obj.get("payload")?.asString ?: return
-                val decrypted = crypto.decrypt(enc)
-                handleIncomingWsText(decrypted, authSignal, isDecrypted = true)
+                val decrypted = try {
+                    crypto.decrypt(enc)
+                } catch (_: Exception) {
+                    return
+                }
+                handleIncomingWsText(decrypted, authSignal, client, epoch, isDecrypted = true)
+            }
+
+            "notification", "notification_dismissed" -> {
+                // Strictly one-way (Android -> Windows); ignore any inbound notification packets safely
+                Log.d(TAG, "Ignoring inbound notification frame on Android peer client")
             }
 
             "clipboard", null -> {
@@ -725,6 +919,47 @@ class PeerClientManager(
 
             "pong" -> Unit
         }
+    }
+
+    private suspend fun completeOutboundKeyExchange(
+        devId: String,
+        devName: String,
+        normalizedPlatform: String,
+        identityPubKey: String,
+        remotePub: String,
+        tok: String,
+        netMode: String,
+        authSignal: kotlinx.coroutines.CompletableDeferred<Boolean>,
+        client: SimpleWebSocketClient,
+        epoch: Long
+    ) {
+        if (connectionEpoch.get() != epoch || wsClient !== client) return
+        crypto.deriveSharedSecret(remotePub)
+        sessionToken = tok
+        isHotspotMode = netMode.equals("HOTSPOT_DIRECT", ignoreCase = true)
+        if (devId.isNotEmpty()) connectedPeerDeviceId = devId
+        connectedPeerName = devName
+        connectedPeerPlatform = normalizedPlatform
+        isApproved = true
+
+        if (devId.isNotEmpty()) {
+            trustedDeviceDao.insert(
+                TrustedDevice(
+                    deviceId = devId,
+                    deviceName = devName,
+                    approvedAt = System.currentTimeMillis(),
+                    platform = normalizedPlatform,
+                    identityKey = identityPubKey
+                )
+            )
+        }
+
+        _connectedPeerLabel.value = "$devName (${connectedPeerIp ?: ""})"
+        if (!authSignal.isCompleted) authSignal.complete(true)
+        onNotificationUpdate("🔒 Connected to $devName")
+        onStateChanged()
+
+        fetchAndDownloadPendingTransfers()
     }
 
     private fun isLocalIp(ip: String): Boolean {

@@ -9,11 +9,15 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.HelpOutline
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -24,8 +28,12 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.example.devicesync.FileTransferManager
 import com.example.devicesync.R
 import com.example.devicesync.data.TransferItem
@@ -48,9 +56,32 @@ fun SyncScreen(viewModel: SyncViewModel) {
     val activeProgressMap by FileTransferManager.progressFlow.collectAsState()
     var showTrustedDevices by remember { mutableStateOf(false) }
     var showSettings by remember { mutableStateOf(false) }
+    var showMirroredApps by remember { mutableStateOf(false) }
     var showAvailableDevices by remember { mutableStateOf(false) }
+    var showHelpGuide by remember { mutableStateOf(false) }
     val snackbarHostState = remember { SnackbarHostState() }
     val coroutineScope = rememberCoroutineScope()
+    val lifecycleOwner = LocalLifecycleOwner.current
+
+    LaunchedEffect(Unit) {
+        FileTransferManager.failureEvents.collect { errorMsg ->
+            snackbarHostState.showSnackbar(
+                message = errorMsg,
+                actionLabel = "ERROR",
+                duration = SnackbarDuration.Short
+            )
+        }
+    }
+
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                viewModel.refreshNotificationStatus()
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
 
     // ── Modern Pickers ──
     val photoPickerLauncher = rememberLauncherForActivityResult(
@@ -154,11 +185,26 @@ fun SyncScreen(viewModel: SyncViewModel) {
                         )
                     },
                     text = {
-                        Text(
-                            "Allow connection from ${request.deviceName}?",
-                            color = SyncColors.Subtext,
-                            fontSize = 13.sp
-                        )
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Text(
+                                "Allow connection from ${request.deviceName} (${request.platform.replaceFirstChar { it.uppercase() }})?",
+                                color = SyncColors.Subtext,
+                                fontSize = 13.sp
+                            )
+                            if (request.fingerprint.isNotBlank()) {
+                                Text(
+                                    "Peer Fingerprint: ${request.fingerprint}",
+                                    color = SyncColors.Yellow,
+                                    fontWeight = FontWeight.SemiBold,
+                                    fontSize = 12.sp
+                                )
+                                Text(
+                                    "Your Fingerprint: ${viewModel.ownIdentityFingerprint}",
+                                    color = SyncColors.Blue,
+                                    fontSize = 12.sp
+                                )
+                            }
+                        }
                     },
                     confirmButton = {
                         TextButton(onClick = { request.onResult(true) }) {
@@ -284,7 +330,44 @@ fun SyncScreen(viewModel: SyncViewModel) {
 
                 Spacer(modifier = Modifier.height(12.dp))
 
-                Text(text = "📁 Transfer Activity", color = SyncColors.Subtext, fontSize = 13.sp, fontWeight = FontWeight.Medium)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "📁 Transfer Activity",
+                        color = SyncColors.Subtext,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Medium
+                    )
+                    Surface(
+                        color = SyncColors.Surface1,
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(14.dp))
+                            .clickable { showHelpGuide = true }
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                        ) {
+                            Text(
+                                text = "Quick Share & Limits",
+                                color = SyncColors.Text,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Medium
+                            )
+                            Spacer(modifier = Modifier.width(5.dp))
+                            Icon(
+                                imageVector = Icons.AutoMirrored.Filled.HelpOutline,
+                                contentDescription = "User Guide & Transfer Limits",
+                                tint = SyncColors.Mauve,
+                                modifier = Modifier.size(16.dp)
+                            )
+                        }
+                    }
+                }
                 Spacer(modifier = Modifier.height(6.dp))
 
                 LazyColumn(modifier = Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -338,7 +421,7 @@ fun SyncScreen(viewModel: SyncViewModel) {
     }
 
     // ── Available Devices picker (M3) ──
-    if (showAvailableDevices) {
+    if (showAvailableDevices && connectionRequest == null) {
         val isConnecting = viewModel.connectingPeerIp != null
         AlertDialog(
             onDismissRequest = {
@@ -458,7 +541,10 @@ fun SyncScreen(viewModel: SyncViewModel) {
             containerColor = SyncColors.Surface0,
             title = { Text("⚙️ Settings", color = SyncColors.Text, fontWeight = FontWeight.Bold, fontSize = 16.sp) },
             text = {
-                Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                Column(
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                    modifier = Modifier.verticalScroll(rememberScrollState())
+                ) {
                     Text("Device Display Name", color = SyncColors.Subtext, fontSize = 12.sp)
                     OutlinedTextField(
                         value = nameInput,
@@ -476,6 +562,23 @@ fun SyncScreen(viewModel: SyncViewModel) {
                     HorizontalDivider(color = SyncColors.Surface1)
                     Text("Storage Location", color = SyncColors.Subtext, fontSize = 12.sp)
                     Text(viewModel.storagePathDescription, color = SyncColors.Blue, fontSize = 12.sp)
+
+                    NotificationMirroringSettingsSection(
+                        ownFingerprint = viewModel.ownIdentityFingerprint,
+                        permissionGranted = viewModel.isNotificationAccessGranted,
+                        listenerBound = viewModel.isNotificationListenerBound,
+                        mirroringEnabled = viewModel.mirroringEnabled,
+                        mirrorAllApps = viewModel.mirrorAllApps,
+                        onToggleMirroring = { viewModel.setNotificationMirroringEnabled(it) },
+                        onToggleMirrorAll = { viewModel.setMirrorAllAppsEnabled(it) },
+                        onOpenPermissionSettings = { viewModel.openNotificationAccessSettings() },
+                        onOpenAppInfo = { viewModel.openAppInfoRestrictedSettings() },
+                        onOpenAppsPicker = {
+                            viewModel.loadMirrorableApps()
+                            showMirroredApps = true
+                        },
+                        onSendTestNotification = { viewModel.sendTestMirrorNotification() }
+                    )
                 }
             },
             confirmButton = {
@@ -488,6 +591,96 @@ fun SyncScreen(viewModel: SyncViewModel) {
                 TextButton(onClick = { showSettings = false }) { Text("Cancel", color = SyncColors.Overlay) }
             }
         )
+    }
+
+    if (showHelpGuide) {
+        HelpGuideDialog(onDismiss = { showHelpGuide = false })
+    }
+
+    if (showMirroredApps) {
+        var searchQuery by remember { mutableStateOf("") }
+        ModalBottomSheet(
+            onDismissRequest = { showMirroredApps = false },
+            containerColor = SyncColors.Surface0
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 8.dp)
+            ) {
+                Text(
+                    "Mirrored Apps",
+                    color = SyncColors.Text,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 17.sp
+                )
+                Text(
+                    "Selected apps mirror active notifications (read-only) to connected Windows PCs.",
+                    color = SyncColors.Subtext,
+                    fontSize = 12.sp
+                )
+                Spacer(modifier = Modifier.height(10.dp))
+                OutlinedTextField(
+                    value = searchQuery,
+                    onValueChange = { searchQuery = it },
+                    singleLine = true,
+                    placeholder = { Text("Search installed or seen apps...", color = SyncColors.Overlay) },
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedBorderColor = SyncColors.Mauve,
+                        unfocusedBorderColor = SyncColors.Surface1,
+                        focusedTextColor = SyncColors.Text,
+                        unfocusedTextColor = SyncColors.Text
+                    ),
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Spacer(modifier = Modifier.height(8.dp))
+
+                if (viewModel.isLoadingMirrorApps) {
+                    Box(modifier = Modifier.fillMaxWidth().padding(24.dp), contentAlignment = Alignment.Center) {
+                        CircularProgressIndicator(color = SyncColors.Mauve)
+                    }
+                } else {
+                    val q = searchQuery.trim().lowercase()
+                    val filtered = if (q.isEmpty()) viewModel.mirrorableApps
+                    else viewModel.mirrorableApps.filter {
+                        it.appName.lowercase().contains(q) || it.packageName.lowercase().contains(q)
+                    }
+                    LazyColumn(modifier = Modifier.fillMaxWidth().heightIn(max = 380.dp)) {
+                        items(filtered, key = { it.packageName }) { appInfo ->
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier.fillMaxWidth().padding(vertical = 6.dp)
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = appInfo.appName,
+                                        color = SyncColors.Text,
+                                        fontWeight = FontWeight.Medium,
+                                        fontSize = 14.sp,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    Text(
+                                        text = appInfo.packageName + if (appInfo.isDefaultEligible) " \u00B7 Default" else "",
+                                        color = SyncColors.Subtext,
+                                        fontSize = 11.sp,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                                Switch(
+                                    checked = appInfo.isMirrored,
+                                    onCheckedChange = { enabled ->
+                                        viewModel.toggleAppMirroring(appInfo.packageName, enabled)
+                                    }
+                                )
+                            }
+                        }
+                    }
+                }
+                Spacer(modifier = Modifier.height(16.dp))
+            }
+        }
     }
 }
 

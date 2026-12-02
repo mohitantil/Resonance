@@ -54,10 +54,41 @@ namespace WindowsAgent
                     deviceId    TEXT PRIMARY KEY,
                     deviceName  TEXT NOT NULL,
                     platform    TEXT NOT NULL DEFAULT 'unknown',
+                    identityKey TEXT NOT NULL DEFAULT '',
                     approvedAt  INTEGER NOT NULL
                 );
             ";
             cmd.ExecuteNonQuery();
+
+            EnsureTrustedDeviceColumns(connection);
+        }
+
+        private static void EnsureTrustedDeviceColumns(SqliteConnection connection)
+        {
+            var existingCols = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            using (var infoCmd = connection.CreateCommand())
+            {
+                infoCmd.CommandText = "PRAGMA table_info(trusted_devices)";
+                using var reader = infoCmd.ExecuteReader();
+                while (reader.Read())
+                {
+                    existingCols.Add(reader.GetString(1));
+                }
+            }
+
+            if (!existingCols.Contains("platform"))
+            {
+                using var alter = connection.CreateCommand();
+                alter.CommandText = "ALTER TABLE trusted_devices ADD COLUMN platform TEXT NOT NULL DEFAULT 'unknown'";
+                alter.ExecuteNonQuery();
+            }
+
+            if (!existingCols.Contains("identityKey"))
+            {
+                using var alter = connection.CreateCommand();
+                alter.CommandText = "ALTER TABLE trusted_devices ADD COLUMN identityKey TEXT NOT NULL DEFAULT ''";
+                alter.ExecuteNonQuery();
+            }
         }
 
         // ─── Trusted Device operations ──────────────────────────────────────
@@ -73,19 +104,45 @@ namespace WindowsAgent
             return Convert.ToInt64(cmd.ExecuteScalar()) > 0;
         }
 
-        public void AddTrustedDevice(string deviceId, string deviceName, string platform = "unknown")
+        public TrustedDeviceEntry? GetTrustedDevice(string deviceId)
+        {
+            if (string.IsNullOrWhiteSpace(deviceId)) return null;
+            using var connection = new SqliteConnection(_connectionString);
+            connection.Open();
+            var cmd = connection.CreateCommand();
+            cmd.CommandText = "SELECT deviceId, deviceName, platform, approvedAt, identityKey FROM trusted_devices WHERE deviceId = @id LIMIT 1";
+            cmd.Parameters.AddWithValue("@id", deviceId);
+            using var reader = cmd.ExecuteReader();
+            if (!reader.Read()) return null;
+            return new TrustedDeviceEntry
+            {
+                DeviceId = reader.GetString(0),
+                DeviceName = reader.GetString(1),
+                Platform = reader.GetString(2),
+                ApprovedAt = reader.GetInt64(3),
+                IdentityKey = reader.GetString(4)
+            };
+        }
+
+        public void AddTrustedDevice(string deviceId, string deviceName, string platform = "unknown", string identityKey = "")
         {
             if (string.IsNullOrWhiteSpace(deviceId)) return;
             using var connection = new SqliteConnection(_connectionString);
             connection.Open();
             var cmd = connection.CreateCommand();
             cmd.CommandText = @"
-                INSERT OR REPLACE INTO trusted_devices (deviceId, deviceName, platform, approvedAt)
-                VALUES (@id, @name, @plat, @ts)
+                INSERT INTO trusted_devices (deviceId, deviceName, platform, identityKey, approvedAt)
+                VALUES (@id, @name, @plat, @ikey, @ts)
+                ON CONFLICT(deviceId) DO UPDATE SET
+                    deviceName = excluded.deviceName,
+                    platform = CASE WHEN excluded.platform != 'unknown' THEN excluded.platform ELSE trusted_devices.platform END,
+                    identityKey = CASE WHEN excluded.identityKey != '' THEN excluded.identityKey ELSE trusted_devices.identityKey END,
+                    approvedAt = excluded.approvedAt
             ";
             cmd.Parameters.AddWithValue("@id", deviceId);
             cmd.Parameters.AddWithValue("@name", string.IsNullOrWhiteSpace(deviceName) ? deviceId : deviceName);
             cmd.Parameters.AddWithValue("@plat", string.IsNullOrWhiteSpace(platform) ? "unknown" : platform);
+            cmd.Parameters.AddWithValue("@ikey", identityKey ?? "");
             cmd.Parameters.AddWithValue("@ts", DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
             cmd.ExecuteNonQuery();
         }
@@ -96,7 +153,7 @@ namespace WindowsAgent
             using var connection = new SqliteConnection(_connectionString);
             connection.Open();
             var cmd = connection.CreateCommand();
-            cmd.CommandText = "SELECT deviceId, deviceName, platform, approvedAt FROM trusted_devices ORDER BY approvedAt DESC";
+            cmd.CommandText = "SELECT deviceId, deviceName, platform, approvedAt, identityKey FROM trusted_devices ORDER BY approvedAt DESC";
             using var reader = cmd.ExecuteReader();
             while (reader.Read())
             {
@@ -105,7 +162,8 @@ namespace WindowsAgent
                     DeviceId = reader.GetString(0),
                     DeviceName = reader.GetString(1),
                     Platform = reader.GetString(2),
-                    ApprovedAt = reader.GetInt64(3)
+                    ApprovedAt = reader.GetInt64(3),
+                    IdentityKey = reader.GetString(4)
                 });
             }
             return list;
@@ -279,6 +337,7 @@ namespace WindowsAgent
         public string DeviceId { get; set; } = "";
         public string DeviceName { get; set; } = "";
         public string Platform { get; set; } = "unknown";
+        public string IdentityKey { get; set; } = "";
         public long ApprovedAt { get; set; }
     }
 

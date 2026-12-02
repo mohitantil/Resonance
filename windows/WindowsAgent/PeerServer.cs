@@ -18,7 +18,12 @@ using System.Threading.Tasks;
 
 namespace WindowsAgent
 {
-    public record PeerApprovalRequest(string DeviceId, string DeviceName, string Platform, TaskCompletionSource<bool> Decision);
+    public record PeerApprovalRequest(
+        string DeviceId,
+        string DeviceName,
+        string Platform,
+        string Fingerprint,
+        TaskCompletionSource<bool> Decision);
 
     /// <summary>
     /// Embedded user-mode HTTP/1.1 + WebSocket server running on port 7777.
@@ -39,7 +44,8 @@ namespace WindowsAgent
             public string DeviceId { get; set; } = "";
             public string DeviceName { get; set; } = "Peer Device";
             public string Platform { get; set; } = "unknown";
-            public bool IsApproved { get; set; }
+            public volatile bool IsApproved;
+            public volatile bool IsHandshakePending;
             public long LastReceiveTick;
             public int UnackedWatchdogs;
         }
@@ -51,12 +57,15 @@ namespace WindowsAgent
             public Action<long, long>? OnProgress { get; init; }
             public TaskCompletionSource<bool> Completion { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
             public CancellationToken RegistrationCt { get; init; }
+            public CancellationToken WatchdogCt { get; init; }
         }
 
         private readonly ClipboardDatabase _db;
         private readonly StorageSettings _storageSettings;
         private readonly ClipboardSyncEngine _syncEngine;
         private readonly int _port;
+
+        internal TimeSpan? UploadStallTimeoutOverride { get; set; }
 
         private TcpListener? _listener;
         private CancellationTokenSource? _cts;
@@ -68,7 +77,12 @@ namespace WindowsAgent
         public event Action<TransferEntry>? FileReceived;
         public event Action<TransferEntry>? FileSent;
         public event Action<PeerApprovalRequest>? ApprovalRequested;
+        public event Action<PeerApprovalRequest>? ApprovalCancelled;
+        public event Action<JObject>? NotificationReceived;
+        public event Action<string>? NotificationDismissedReceived;
         public event Action? ClientsChanged;
+
+        public bool HasPendingHandshakes => _sessions.Values.Any(s => s.IsHandshakePending);
 
         public int ConnectedClientsCount =>
             _sessions.Values.Count(s => s.IsApproved && s.Crypto.IsEstablished && s.WebSocket.State == WebSocketState.Open);
@@ -194,7 +208,8 @@ namespace WindowsAgent
         {
             if (ConnectedClientsCount == 0) return false;
             var fi = new FileInfo(item.FilePath);
-            if (!fi.Exists || fi.Length > FileUploader.MaxTransferBytes) return false;
+            long maxBytes = FileUploader.GetMaxTransferBytes(AreAllClientsOnHotspot);
+            if (!fi.Exists || fi.Length > maxBytes) return false;
 
             var info = new TransferInfo
             {
@@ -204,16 +219,23 @@ namespace WindowsAgent
                 Size = fi.Length
             };
 
+            using var timeoutScope = new TransferTimeoutScope(fi.Length, ct);
             var staged = new StagedServerTransfer
             {
                 Item = item,
                 Info = info,
-                OnProgress = onProgress,
-                RegistrationCt = ct
+                OnProgress = (sent, total) =>
+                {
+                    timeoutScope.Touch();
+                    onProgress?.Invoke(sent, total);
+                },
+                RegistrationCt = ct,
+                WatchdogCt = timeoutScope.Token
             };
             _stagedTransfers[info.Token] = staged;
 
             using var ctReg = ct.Register(() => staged.Completion.TrySetCanceled(ct));
+            using var stallReg = timeoutScope.Token.Register(() => staged.Completion.TrySetResult(false));
 
             try
             {
@@ -229,10 +251,8 @@ namespace WindowsAgent
 
                 await SendEncryptedToAllClientsAsync(notifyPayload);
 
-                // Wait for peer client to fetch GET /transfer/{token} + DELETE completion ack
-                using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-                timeoutCts.CancelAfter(TimeSpan.FromHours(4));
-                var completedTask = await Task.WhenAny(staged.Completion.Task, Task.Delay(Timeout.Infinite, timeoutCts.Token));
+                // Wait for peer client to stream GET /transfer/{token} + DELETE ack, bounded by 45s stall watchdog & size-scaled deadline
+                var completedTask = await Task.WhenAny(staged.Completion.Task, Task.Delay(Timeout.Infinite, timeoutScope.Token));
                 if (completedTask == staged.Completion.Task && await staged.Completion.Task)
                 {
                     var entry = new TransferEntry
@@ -250,6 +270,10 @@ namespace WindowsAgent
                     FileSent?.Invoke(entry);
                     StatusChanged?.Invoke($"Sent: {info.FileName} ✓");
                     return true;
+                }
+                if (!ct.IsCancellationRequested && (timeoutScope.TimedOutStall || timeoutScope.TimedOutOverall))
+                {
+                    StatusChanged?.Invoke($"Send {timeoutScope.TimeoutReason}: {info.FileName}");
                 }
                 return false;
             }
@@ -447,6 +471,11 @@ namespace WindowsAgent
                             try { await ws.CloseOutputAsync(result.CloseStatus ?? WebSocketCloseStatus.NormalClosure, result.CloseStatusDescription ?? "", CancellationToken.None); } catch { }
                             return;
                         }
+                        if (msgMs.Length + result.Count > 1_048_576)
+                        {
+                            await CloseSessionQuietlyAsync(session, WebSocketCloseStatus.MessageTooBig, "Frame exceeds 1 MB limit");
+                            return;
+                        }
                         msgMs.Write(buf, 0, result.Count);
                     } while (!result.EndOfMessage);
 
@@ -490,89 +519,95 @@ namespace WindowsAgent
             switch (type)
             {
                 case "key_exchange":
-                    var remotePubKey = obj["pubKey"]?.ToString();
-                    var deviceId = obj["deviceId"]?.ToString() ?? "";
-                    var deviceName = obj["deviceName"]?.ToString() ?? "Peer Device";
-                    var platform = obj["platform"]?.ToString() ?? "unknown";
-                    if (string.IsNullOrWhiteSpace(remotePubKey) || string.IsNullOrWhiteSpace(deviceId))
+                    if (isDecrypted || session.IsApproved || session.IsHandshakePending)
                         return;
 
-                    // Split-brain guard: if outbound ClientWebSocket already connected to this exact peer
-                    if (_syncEngine.IsConnected && _syncEngine.ConnectedPeerDeviceId == deviceId)
+                    var remotePubKey = obj["pubKey"]?.ToString();
+                    var deviceId = (obj["deviceId"]?.ToString() ?? "").Trim();
+                    var deviceName = obj["deviceName"]?.ToString() ?? "Peer Device";
+                    var platform = obj["platform"]?.ToString() ?? "unknown";
+                    var identityPubKey = obj["identityPubKey"]?.ToString();
+                    var keySig = obj["keySig"]?.ToString();
+
+                    var pinned = string.IsNullOrWhiteSpace(deviceId) ? null : _db.GetTrustedDevice(deviceId);
+                    var eval = PeerTrustEvaluator.EvaluateKeyExchange(
+                        deviceId, platform, remotePubKey, identityPubKey, keySig, networkMode: null, pinned);
+
+                    if (eval.Status == PeerTrustStatus.Rejected)
                     {
-                        if (string.CompareOrdinal(_storageSettings.DeviceId, deviceId) < 0)
+                        await CloseSessionQuietlyAsync(session, WebSocketCloseStatus.PolicyViolation, eval.RejectReason);
+                        return;
+                    }
+
+                    if (eval.Status == PeerTrustStatus.Trusted)
+                    {
+                        if (ShouldDropForSplitBrain(session, deviceId))
                         {
-                            // Our outbound client role takes precedence — close inbound cleanly
                             await CloseSessionQuietlyAsync(session, WebSocketCloseStatus.NormalClosure, "Deterministic client tie-breaker");
                             return;
                         }
-                        else
-                        {
-                            // Remote peer is deterministic Client — drop our outbound client
-                            _ = _syncEngine.DisconnectAsync();
-                        }
+                        _db.AddTrustedDevice(deviceId, deviceName, eval.NormalizedPlatform, identityPubKey!);
+                        await CompleteInboundKeyExchangeAsync(session, deviceId, deviceName, eval.NormalizedPlatform, remotePubKey!);
+                        return;
                     }
 
-                    bool trusted = _db.IsTrustedDevice(deviceId);
-                    if (!trusted)
+                    var handler = ApprovalRequested;
+                    if (handler == null)
                     {
-                        var handler = ApprovalRequested;
-                        if (handler == null)
-                        {
-                            await CloseSessionQuietlyAsync(session, WebSocketCloseStatus.PolicyViolation, "No UI to approve");
-                            return;
-                        }
+                        await CloseSessionQuietlyAsync(session, WebSocketCloseStatus.PolicyViolation, "No UI to approve");
+                        return;
+                    }
 
+                    session.IsHandshakePending = true;
+                    _ = Task.Run(async () =>
+                    {
                         var tcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
-                        handler.Invoke(new PeerApprovalRequest(deviceId, deviceName, platform, tcs));
-                        bool approved;
+                        var req = new PeerApprovalRequest(deviceId, deviceName, eval.NormalizedPlatform, eval.Fingerprint, tcs);
+                        bool approved = false;
                         try
                         {
+                            handler.Invoke(req);
                             using var delayCts = new CancellationTokenSource(TimeSpan.FromSeconds(45));
                             using var reg = delayCts.Token.Register(() => tcs.TrySetResult(false));
                             approved = await tcs.Task;
-                        }
-                        catch { approved = false; }
 
-                        if (!approved)
+                            if (!approved || session.WebSocket.State != WebSocketState.Open)
+                            {
+                                await CloseSessionQuietlyAsync(session, WebSocketCloseStatus.PolicyViolation, "Declined by user");
+                                return;
+                            }
+
+                            if (ShouldDropForSplitBrain(session, deviceId))
+                            {
+                                await CloseSessionQuietlyAsync(session, WebSocketCloseStatus.NormalClosure, "Deterministic client tie-breaker");
+                                return;
+                            }
+
+                            _db.AddTrustedDevice(deviceId, deviceName, eval.NormalizedPlatform, identityPubKey!);
+                            await CompleteInboundKeyExchangeAsync(session, deviceId, deviceName, eval.NormalizedPlatform, remotePubKey!);
+                        }
+                        catch (Exception ex)
                         {
-                            await CloseSessionQuietlyAsync(session, WebSocketCloseStatus.PolicyViolation, "Declined by user");
-                            return;
+                            Debug.WriteLine($"PeerServer: Approval workflow error: {ex.Message}");
+                            await CloseSessionQuietlyAsync(session, WebSocketCloseStatus.PolicyViolation, "Handshake error");
                         }
-
-                        _db.AddTrustedDevice(deviceId, deviceName, platform);
-                    }
-
-                    session.DeviceId = deviceId;
-                    session.DeviceName = deviceName;
-                    session.Platform = platform;
-                    session.Crypto.DeriveSharedSecret(remotePubKey);
-                    session.IsApproved = true;
-
-                    var reply = JsonConvert.SerializeObject(new
-                    {
-                        type = "key_exchange",
-                        pubKey = session.Crypto.GetPublicKeyBase64(),
-                        sessionToken = session.SessionToken,
-                        networkMode = session.IsHotspot ? "HOTSPOT_DIRECT" : "SHARED_WIFI_LAN",
-                        deviceId = _storageSettings.DeviceId,
-                        deviceName = _storageSettings.DisplayName,
-                        platform = "windows"
+                        finally
+                        {
+                            session.IsHandshakePending = false;
+                            if (!approved || session.WebSocket.State != WebSocketState.Open)
+                                ApprovalCancelled?.Invoke(req);
+                        }
                     });
-                    await SendWebSocketTextAsync(session, reply);
-
-                    _storageSettings.LastConnectedIp = session.RemoteIp;
-                    ClientsChanged?.Invoke();
-                    StatusChanged?.Invoke($"Connected ✓ ({deviceName})");
-                    await _syncEngine.FlushPendingClipboardAsync();
                     break;
 
                 case "encrypted":
-                    if (!session.IsApproved || !session.Crypto.IsEstablished) return;
+                    if (isDecrypted || !session.IsApproved || !session.Crypto.IsEstablished) return;
                     var enc = obj["payload"]?.ToString();
                     if (enc != null)
                     {
-                        var decrypted = session.Crypto.Decrypt(enc);
+                        string decrypted;
+                        try { decrypted = session.Crypto.Decrypt(enc); }
+                        catch { return; }
                         await RouteServerMessageAsync(session, decrypted, isDecrypted: true);
                     }
                     break;
@@ -584,11 +619,87 @@ namespace WindowsAgent
                         _syncEngine.AcceptExternalClipboardPayload(obj);
                     break;
 
+                case "notification":
+                    if (!isDecrypted || !session.IsApproved || !session.Crypto.IsEstablished) return;
+                    if (!string.Equals(session.Platform, "android", StringComparison.OrdinalIgnoreCase)) return;
+                    NotificationReceived?.Invoke(obj);
+                    break;
+
+                case "notification_dismissed":
+                    if (!isDecrypted || !session.IsApproved || !session.Crypto.IsEstablished) return;
+                    if (!string.Equals(session.Platform, "android", StringComparison.OrdinalIgnoreCase)) return;
+                    var dismissKey = obj["key"]?.ToString() ?? "";
+                    if (!string.IsNullOrEmpty(dismissKey))
+                        NotificationDismissedReceived?.Invoke(dismissKey);
+                    break;
+
                 case "ping":
                     var pong = JsonConvert.SerializeObject(new { type = "pong" });
                     await SendWebSocketTextAsync(session, pong);
                     break;
             }
+        }
+
+        private bool ShouldDropForSplitBrain(InboundPeerSession session, string deviceId)
+        {
+            if (_syncEngine.IsConnected && _syncEngine.ConnectedPeerDeviceId == deviceId)
+            {
+                if (string.CompareOrdinal(_storageSettings.DeviceId, deviceId) < 0)
+                    return true;
+                _ = _syncEngine.DisconnectAsync();
+            }
+            return false;
+        }
+
+        private async Task CompleteInboundKeyExchangeAsync(
+            InboundPeerSession session,
+            string deviceId,
+            string deviceName,
+            string normalizedPlatform,
+            string remotePubKey)
+        {
+            session.DeviceId = deviceId;
+            session.DeviceName = deviceName;
+            session.Platform = normalizedPlatform;
+            session.Crypto.GenerateKeyPair();
+            session.Crypto.DeriveSharedSecret(remotePubKey);
+
+            var ephPub = session.Crypto.GetPublicKeyBase64();
+            var netMode = session.IsHotspot ? "HOTSPOT_DIRECT" : "SHARED_WIFI_LAN";
+            var (idPub, idPriv) = _storageSettings.GetOrCreateIdentityKeyPair();
+            var transcript = SessionCrypto.BuildKeyExchangeTranscript(_storageSettings.DeviceId, "windows", idPub, ephPub, netMode);
+            var keySig = SessionCrypto.SignTranscript(idPriv, transcript);
+
+            var reply = JsonConvert.SerializeObject(new
+            {
+                type = "key_exchange",
+                pubKey = ephPub,
+                identityPubKey = idPub,
+                keySig,
+                sessionToken = session.SessionToken,
+                networkMode = netMode,
+                deviceId = _storageSettings.DeviceId,
+                deviceName = _storageSettings.DisplayName,
+                platform = "windows"
+            });
+
+            var replyBytes = Encoding.UTF8.GetBytes(reply);
+            await session.SendLock.WaitAsync();
+            try
+            {
+                if (session.WebSocket.State != WebSocketState.Open) return;
+                session.IsApproved = true;
+                await session.WebSocket.SendAsync(new ArraySegment<byte>(replyBytes), WebSocketMessageType.Text, true, CancellationToken.None);
+            }
+            finally
+            {
+                session.SendLock.Release();
+            }
+
+            _storageSettings.LastConnectedIp = session.RemoteIp;
+            ClientsChanged?.Invoke();
+            StatusChanged?.Invoke($"Connected ✓ ({deviceName})");
+            await _syncEngine.FlushPendingClipboardAsync();
         }
 
         private async Task HandleGetTransfersAsync(Stream stream, HttpRequestHeader header)
@@ -625,6 +736,13 @@ namespace WindowsAgent
                 return;
             }
 
+            long sessionMaxBytes = FileUploader.GetMaxTransferBytes(session.IsHotspot);
+            if (staged.Info.Size > sessionMaxBytes)
+            {
+                await WriteJsonResponseAsync(stream, 413, "Payload Too Large", """{"error":"file exceeds network transfer limit"}""");
+                return;
+            }
+
             bool encrypt = !session.IsHotspot;
             var encMode = encrypt ? "CHUNKED_AES_GCM" : "NONE";
             var encodedName = Uri.EscapeDataString(staged.Info.FileName);
@@ -639,8 +757,11 @@ namespace WindowsAgent
                 headersSb.Append($"Content-Length: {staged.Info.Size}\r\n");
             headersSb.Append("Connection: close\r\n\r\n");
 
+            using var streamCts = CancellationTokenSource.CreateLinkedTokenSource(ct, staged.WatchdogCt);
+            var streamCt = streamCts.Token;
+
             var hdrBytes = Encoding.ASCII.GetBytes(headersSb.ToString());
-            await stream.WriteAsync(hdrBytes, ct);
+            await stream.WriteAsync(hdrBytes, streamCt);
 
             try
             {
@@ -651,20 +772,20 @@ namespace WindowsAgent
                         fs,
                         stream,
                         sent => staged.OnProgress?.Invoke(sent, staged.Info.Size),
-                        ct);
+                        streamCt);
                 }
                 else
                 {
                     var buffer = new byte[64 * 1024];
                     long totalSent = 0;
                     int r;
-                    while ((r = await fs.ReadAsync(buffer, ct)) > 0)
+                    while ((r = await fs.ReadAsync(buffer, streamCt)) > 0)
                     {
-                        await stream.WriteAsync(buffer.AsMemory(0, r), ct);
+                        await stream.WriteAsync(buffer.AsMemory(0, r), streamCt);
                         totalSent += r;
                         staged.OnProgress?.Invoke(totalSent, staged.Info.Size);
                     }
-                    await stream.FlushAsync(ct);
+                    await stream.FlushAsync(streamCt);
                 }
             }
             catch (Exception ex)
@@ -701,7 +822,8 @@ namespace WindowsAgent
                 return;
             }
 
-            if (!long.TryParse(header.GetHeader("x-file-size"), out long fileSize) || fileSize < 0 || fileSize > FileUploader.MaxTransferBytes)
+            long sessionMaxBytes = FileUploader.GetMaxTransferBytes(session.IsHotspot);
+            if (!long.TryParse(header.GetHeader("x-file-size"), out long fileSize) || fileSize < 0 || fileSize > sessionMaxBytes)
             {
                 await WriteJsonResponseAsync(responseStream, 400, "Bad Request", """{"error":"invalid file size"}""");
                 return;
@@ -748,6 +870,9 @@ namespace WindowsAgent
                     ? new BoundedReadStream(bodyStream, contentLength)
                     : bodyStream;
 
+            using var receiveTimeout = new TransferTimeoutScope(fileSize, ct, stallTimeout: UploadStallTimeoutOverride);
+            var transferCt = receiveTimeout.Token;
+
             try
             {
                 long totalWritten = 0;
@@ -757,12 +882,13 @@ namespace WindowsAgent
                 {
                     if (encMode == "CHUNKED_AES_GCM")
                     {
-                        var maxAllowed = fileSize > 0 ? Math.Min(fileSize, FileUploader.MaxTransferBytes) : FileUploader.MaxTransferBytes;
+                        var maxAllowed = fileSize > 0 ? Math.Min(fileSize, sessionMaxBytes) : sessionMaxBytes;
                         totalWritten = await session.Crypto.DecryptStreamChunkedAsync(
                             inputStream,
                             fs,
                             bytes =>
                             {
+                                receiveTimeout.Touch();
                                 var pct = fileSize > 0 ? (int)((bytes * 100L) / fileSize) : 0;
                                 if (pct != lastPct)
                                 {
@@ -770,19 +896,20 @@ namespace WindowsAgent
                                     StatusChanged?.Invoke($"Receiving {safeName}: {pct}%");
                                 }
                             },
-                            ct,
+                            transferCt,
                             maxPlainBytes: maxAllowed);
                     }
                     else
                     {
                         var buffer = new byte[64 * 1024];
                         int r;
-                        while ((r = await inputStream.ReadAsync(buffer, ct)) > 0)
+                        while ((r = await inputStream.ReadAsync(buffer, transferCt)) > 0)
                         {
-                            await fs.WriteAsync(buffer.AsMemory(0, r), ct);
+                            receiveTimeout.Touch();
+                            await fs.WriteAsync(buffer.AsMemory(0, r), transferCt);
                             totalWritten += r;
-                            if (totalWritten > FileUploader.MaxTransferBytes)
-                                throw new IOException("Upload exceeds 5 GB limit");
+                            if (totalWritten > sessionMaxBytes)
+                                throw new IOException($"Upload exceeds {(session.IsHotspot ? "15 GB" : "5 GB")} limit");
                             var pct = fileSize > 0 ? (int)((totalWritten * 100L) / fileSize) : 0;
                             if (pct != lastPct)
                             {
@@ -800,10 +927,10 @@ namespace WindowsAgent
                 if (te.Contains("chunked", StringComparison.OrdinalIgnoreCase))
                 {
                     var tailBuf = new byte[64];
-                    while (await inputStream.ReadAsync(tailBuf, ct) > 0) { }
+                    while (await inputStream.ReadAsync(tailBuf, transferCt) > 0) { }
                 }
 
-                await FileDownloader.MoveFileWithRetryAsync(partPath, finalPath, ct);
+                await FileDownloader.MoveFileWithRetryAsync(partPath, finalPath, transferCt);
 
                 var entry = new TransferEntry
                 {
@@ -822,12 +949,47 @@ namespace WindowsAgent
 
                 await WriteJsonResponseAsync(responseStream, 200, "OK", JsonConvert.SerializeObject(new { status = "completed", transferId }));
             }
+            catch (OperationCanceledException) when (!ct.IsCancellationRequested && (receiveTimeout.TimedOutStall || receiveTimeout.TimedOutOverall))
+            {
+                if (File.Exists(partPath)) { try { File.Delete(partPath); } catch { } }
+                string reason = receiveTimeout.TimeoutReason;
+                RecordFailedReceive(transferId, safeName, fileSize, mimeType);
+                StatusChanged?.Invoke($"Receive {reason}: {safeName}");
+                await WriteJsonResponseAsync(responseStream, 408, "Request Timeout", JsonConvert.SerializeObject(new { error = $"upload {reason}" }));
+            }
             catch (Exception ex)
             {
                 if (File.Exists(partPath)) { try { File.Delete(partPath); } catch { } }
+                RecordFailedReceive(transferId, safeName, fileSize, mimeType);
                 StatusChanged?.Invoke($"Receive failed: {safeName}");
                 Debug.WriteLine($"PeerServer POST /upload error: {ex.Message}");
-                await WriteJsonResponseAsync(responseStream, 500, "Internal Server Error", JsonConvert.SerializeObject(new { error = ex.Message }));
+                int statusCode = ex is CryptographicException or InvalidDataException ? 400 : 500;
+                string statusText = statusCode == 400 ? "Bad Request" : "Internal Server Error";
+                await WriteJsonResponseAsync(responseStream, statusCode, statusText, JsonConvert.SerializeObject(new { error = ex.Message }));
+            }
+        }
+
+        private void RecordFailedReceive(string transferId, string fileName, long fileSize, string mimeType)
+        {
+            var entry = new TransferEntry
+            {
+                TransferId = transferId,
+                FileName = fileName,
+                FileSize = fileSize,
+                MimeType = mimeType,
+                Direction = "received",
+                Status = "failed",
+                LocalPath = null,
+                Timestamp = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()
+            };
+            try
+            {
+                _db.InsertTransfer(entry);
+                FileReceived?.Invoke(entry);
+            }
+            catch (Exception dbEx)
+            {
+                Debug.WriteLine($"PeerServer failed to record failed transfer: {dbEx.Message}");
             }
         }
 

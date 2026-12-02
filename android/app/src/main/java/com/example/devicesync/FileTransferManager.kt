@@ -1,4 +1,4 @@
-﻿package com.example.devicesync
+package com.example.devicesync
 
 import android.content.ClipData
 import android.content.Context
@@ -10,8 +10,11 @@ import android.util.Log
 import com.example.devicesync.data.SyncDatabase
 import com.example.devicesync.data.TransferRepository
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.withContext
@@ -22,10 +25,31 @@ import java.util.concurrent.ConcurrentHashMap
 object FileTransferManager {
 
     private const val TAG = "FileTransfer"
-    const val MAX_TRANSFER_BYTES: Long = 5L * 1024L * 1024L * 1024L // 5 GB (64-bit Long)
+    const val MAX_WIFI_TRANSFER_BYTES: Long = 5L * 1024L * 1024L * 1024L // 5 GB over Shared Wi-Fi
+    const val MAX_HOTSPOT_TRANSFER_BYTES: Long = 15L * 1024L * 1024L * 1024L // 15 GB over Direct Hotspot
+    const val MAX_TRANSFER_BYTES: Long = MAX_HOTSPOT_TRANSFER_BYTES
     const val WIFI_SAFE_ENCRYPTED_THRESHOLD: Long = 500L * 1024L * 1024L // 500 MB pre-flight warning on shared LAN
+
+    fun maxTransferBytesForNetwork(isHotspotMode: Boolean): Long =
+        if (isHotspotMode) MAX_HOTSPOT_TRANSFER_BYTES else MAX_WIFI_TRANSFER_BYTES
+
+    const val TRANSFER_CONNECT_TIMEOUT_MS: Int = 10_000 // 10s TCP connect timeout
+    const val TRANSFER_STALL_TIMEOUT_MS: Int = 45_000 // 45s idle socket/stall watchdog
+    const val MIN_TRANSFER_BUDGET_MS: Long = 3L * 60L * 1000L // 3 min floor
+    const val MAX_TRANSFER_BUDGET_MS: Long = 45L * 60L * 1000L // 45 min ceiling
     private const val MIN_PROGRESS_EMIT_DELTA_BYTES: Long = 1024L * 1024L // 1 MB
-    private const val STALE_TRANSFER_TIMEOUT_MS: Long = 30L * 60L * 1000L // 30 minutes
+    private const val STALE_TRANSFER_TIMEOUT_MS: Long = 15L * 60L * 1000L // 15 minutes idle cleanup
+
+    fun computeTransferTimeoutMs(fileSizeBytes: Long): Long {
+        if (fileSizeBytes <= 0L) return MIN_TRANSFER_BUDGET_MS
+        val gb = fileSizeBytes.toDouble() / (1024.0 * 1024.0 * 1024.0)
+        val minutes = 2.0 + (5.0 * gb)
+        val clampedMin = minutes.coerceIn(
+            MIN_TRANSFER_BUDGET_MS / 60_000.0,
+            MAX_TRANSFER_BUDGET_MS / 60_000.0
+        )
+        return (clampedMin * 60_000.0).toLong()
+    }
 
     data class TransferInfo(
         val token: String,
@@ -73,6 +97,14 @@ object FileTransferManager {
     private val activeTransfers = ConcurrentHashMap<String, TransferInfo>()
     private val _progressFlow = MutableStateFlow<Map<String, TransferProgress>>(emptyMap())
     val progressFlow: StateFlow<Map<String, TransferProgress>> = _progressFlow.asStateFlow()
+    private val _failureEvents = MutableSharedFlow<String>(extraBufferCapacity = 16)
+    val failureEvents: SharedFlow<String> = _failureEvents.asSharedFlow()
+
+    fun reportTransferFailure(message: String) {
+        if (message.isNotBlank()) {
+            _failureEvents.tryEmit(message)
+        }
+    }
 
     data class PreFlightFileMeta(
         val name: String,
@@ -82,23 +114,39 @@ object FileTransferManager {
     sealed class PreFlightDecision {
         data class Ready(val totalBytes: Long, val isHotspotMode: Boolean) : PreFlightDecision()
         data class WarnSwitchToHotspot(val totalBytes: Long) : PreFlightDecision()
-        data class RejectedExceedsMax(val fileName: String, val sizeBytes: Long) : PreFlightDecision()
+        data class RejectedExceedsMax(
+            val fileName: String,
+            val sizeBytes: Long,
+            val maxAllowedBytes: Long = MAX_WIFI_TRANSFER_BYTES,
+            val isHotspotMode: Boolean = false
+        ) : PreFlightDecision()
     }
 
     sealed class PreFlightResult {
         data class Ready(val uris: List<Uri>, val totalBytes: Long, val isHotspotMode: Boolean) : PreFlightResult()
         data class WarnSwitchToHotspot(val uris: List<Uri>, val totalBytes: Long) : PreFlightResult()
-        data class RejectedExceedsMax(val fileName: String, val sizeBytes: Long) : PreFlightResult()
+        data class RejectedExceedsMax(
+            val fileName: String,
+            val sizeBytes: Long,
+            val maxAllowedBytes: Long = MAX_WIFI_TRANSFER_BYTES,
+            val isHotspotMode: Boolean = false
+        ) : PreFlightResult()
     }
 
     internal fun evaluatePreFlightSizes(
         files: List<PreFlightFileMeta>,
         isHotspotMode: Boolean
     ): PreFlightDecision {
+        val maxForNetwork = maxTransferBytesForNetwork(isHotspotMode)
         var totalBytes = 0L
         for (file in files) {
-            if (file.sizeBytes > MAX_TRANSFER_BYTES) {
-                return PreFlightDecision.RejectedExceedsMax(file.name, file.sizeBytes)
+            if (file.sizeBytes > maxForNetwork) {
+                return PreFlightDecision.RejectedExceedsMax(
+                    fileName = file.name,
+                    sizeBytes = file.sizeBytes,
+                    maxAllowedBytes = maxForNetwork,
+                    isHotspotMode = isHotspotMode
+                )
             }
             totalBytes += file.sizeBytes.coerceAtLeast(0L)
         }
@@ -120,7 +168,9 @@ object FileTransferManager {
         when (val decision = evaluatePreFlightSizes(metas, isHotspotMode)) {
             is PreFlightDecision.RejectedExceedsMax -> PreFlightResult.RejectedExceedsMax(
                 fileName = decision.fileName,
-                sizeBytes = decision.sizeBytes
+                sizeBytes = decision.sizeBytes,
+                maxAllowedBytes = decision.maxAllowedBytes,
+                isHotspotMode = decision.isHotspotMode
             )
             is PreFlightDecision.WarnSwitchToHotspot -> PreFlightResult.WarnSwitchToHotspot(
                 uris = uris,
@@ -186,9 +236,11 @@ object FileTransferManager {
                     )
                 } catch (_: SecurityException) { }
 
+                val maxForNetwork = maxTransferBytesForNetwork(isHotspotMode)
                 val (rawFileName, size, mimeType) = extractMetadata(context, uri)
-                if (size <= 0L || size > MAX_TRANSFER_BYTES) {
-                    Log.w(TAG, "Skipping $rawFileName: invalid or >5GB size ($size bytes)")
+                if (size <= 0L || size > maxForNetwork) {
+                    val capGb = maxForNetwork / (1024L * 1024L * 1024L)
+                    Log.w(TAG, "Skipping $rawFileName: invalid or >${capGb}GB size ($size bytes)")
                     continue
                 }
 

@@ -21,8 +21,10 @@ public partial class MainWindow : Window
     private readonly ObservableCollection<TransferDisplayItem> _transferItems = new();
     private readonly ObservableCollection<AvailableDeviceDisplayItem> _availableDevices = new();
     private readonly ObservableCollection<TrustedDeviceDisplayItem> _trustedDevices = new();
+    private readonly ObservableCollection<NotificationHistoryItem> _notificationItems = new();
 
     private PeerApprovalRequest? _pendingApproval;
+    private readonly System.Collections.Generic.Queue<PeerApprovalRequest> _approvalQueue = new();
     private System.Windows.Threading.DispatcherTimer? _snackbarTimer;
 
     private static readonly SolidColorBrush BrushGreen       = CreateFrozenBrush(0xA6, 0xE3, 0xA1);
@@ -49,12 +51,14 @@ public partial class MainWindow : Window
         TransfersList.ItemsSource = _transferItems;
         AvailableDevicesList.ItemsSource = _availableDevices;
         TrustedDevicesList.ItemsSource = _trustedDevices;
+        NotificationsList.ItemsSource = _notificationItems;
 
         ActiveTransfersList.ItemsSource = App.TransferQueue.Items;
         App.TransferQueue.ActiveStateChanged += hasActive =>
             Dispatcher.BeginInvoke(() =>
                 ActiveTransfersPanel.Visibility = hasActive ? Visibility.Visible : Visibility.Collapsed);
         App.TransferQueue.StatusChanged += OnStatusChanged;
+        App.TransferQueue.TransferFailed += OnTransferQueueFailed;
 
         DownloadPathText.Text = App.StorageSettings.DownloadFolder;
 
@@ -73,6 +77,10 @@ public partial class MainWindow : Window
         App.PeerServer.FileSent += OnFileTransferCompleted;
         App.PeerServer.ClientsChanged += () => Dispatcher.BeginInvoke(() => OnStatusChanged(StatusText.Text));
         App.PeerServer.ApprovalRequested += OnPeerApprovalRequested;
+        App.PeerServer.ApprovalCancelled += OnPeerApprovalCancelled;
+        App.SyncEngine.ApprovalRequested += OnPeerApprovalRequested;
+        App.SyncEngine.ApprovalCancelled += OnPeerApprovalCancelled;
+        App.NotificationEngine.HistoryChanged += OnNotificationHistoryChanged;
 
         App.StorageSettings.DownloadPathChanged += path => Dispatcher.BeginInvoke(() => DownloadPathText.Text = path);
 
@@ -97,8 +105,15 @@ public partial class MainWindow : Window
 
     private void OnWindowClosed(object? sender, EventArgs e)
     {
+        App.TransferQueue.TransferFailed -= OnTransferQueueFailed;
+        App.NotificationEngine.HistoryChanged -= OnNotificationHistoryChanged;
+        App.PeerServer.ApprovalRequested -= OnPeerApprovalRequested;
+        App.PeerServer.ApprovalCancelled -= OnPeerApprovalCancelled;
+        App.SyncEngine.ApprovalRequested -= OnPeerApprovalRequested;
+        App.SyncEngine.ApprovalCancelled -= OnPeerApprovalCancelled;
         _clipboardListener.ClipboardTextChanged -= OnLocalClipboardChanged;
         _clipboardListener.Dispose();
+        App.NotificationEngine.ClearOnExit();
     }
 
     // ─── Clipboard handlers ─────────────────────────────────────────────
@@ -292,13 +307,39 @@ public partial class MainWindow : Window
         _ = Dispatcher.BeginInvoke(RefreshTransfers);
     }
 
+    private void OnTransferQueueFailed(TransferQueueItem item)
+    {
+        var dir = item.Direction == "Upload" ? "sent" : "received";
+        App.Database.InsertTransfer(new TransferEntry
+        {
+            TransferId = item.DownloadToken ?? item.Id,
+            FileName = item.FileName,
+            FileSize = item.TotalBytes,
+            MimeType = item.MimeType,
+            Direction = dir,
+            Status = "failed",
+            LocalPath = null,
+            Timestamp = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()
+        });
+        _ = Dispatcher.BeginInvoke(RefreshTransfers);
+        var label = item.Cancellation.IsCancellationRequested ? "Transfer cancelled" : "Transfer failed";
+        ShowSnackbar($"{label}: {item.FileName}", isSuccess: false);
+    }
+
     private void OnStatusChanged(string status)
     {
         _ = Dispatcher.BeginInvoke(() =>
         {
             StatusText.Text = status;
 
-            bool clientConnected = App.SyncEngine.IsConnected;
+            if (status.StartsWith("Receive failed", StringComparison.OrdinalIgnoreCase) ||
+                status.StartsWith("Receive stalled", StringComparison.OrdinalIgnoreCase) ||
+                status.StartsWith("Receive timed out", StringComparison.OrdinalIgnoreCase))
+            {
+                ShowSnackbar(status, isSuccess: false);
+            }
+
+            bool clientConnected = App.SyncEngine.IsAuthenticated;
             int serverClients = App.PeerServer?.ConnectedClientsCount ?? 0;
 
             if (clientConnected || serverClients > 0)
@@ -377,18 +418,22 @@ public partial class MainWindow : Window
         foreach (var item in items.Take(20))
         {
             var isSent = item.Direction == "sent";
+            var isFailed = item.Status == "failed";
             var icon = GetIcon(item.MimeType, item.FileName);
 
             _transferItems.Add(new TransferDisplayItem
             {
                 FileName = item.FileName,
                 FormattedSize = FormatBytes(item.FileSize),
-                DirectionDisplay = isSent ? "↑ Sent to Peer" : "↓ Received",
-                DirectionColor = isSent ? BrushBlue : BrushGreen,
+                DirectionDisplay = isFailed
+                    ? (isSent ? "✕ Send Failed" : "✕ Receive Failed")
+                    : (isSent ? "↑ Sent to Peer" : "↓ Received"),
+                DirectionColor = isFailed ? BrushRed : (isSent ? BrushBlue : BrushGreen),
+                ActionLabel = isFailed ? "" : "Open ↗",
                 TimeDisplay = DateTimeOffset.FromUnixTimeMilliseconds(item.Timestamp)
                     .LocalDateTime.ToString("HH:mm:ss"),
                 IconText = icon,
-                LocalPath = item.LocalPath
+                LocalPath = isFailed ? null : item.LocalPath
             });
         }
     }
@@ -528,31 +573,80 @@ public partial class MainWindow : Window
         }
     }
 
-    // ─── Peer Server Approval Dialog ────────────────────────────────────
+    // ─── Peer Server Approval Dialog (Queued, Non-Overwriting) ───────────
 
     private void OnPeerApprovalRequested(PeerApprovalRequest req)
     {
-        Dispatcher.Invoke(() =>
+        Dispatcher.BeginInvoke(() =>
         {
-            _pendingApproval = req;
-            var icon = req.Platform == "windows" ? "💻" : "📱";
-            ApprovalPromptText.Text = $"Allow connection from {icon} {req.DeviceName}?\n\nApproving adds it to your Trusted Devices list.";
-            ApprovalOverlay.Visibility = Visibility.Visible;
+            if (_pendingApproval == null)
+            {
+                ShowApprovalPrompt(req);
+            }
+            else
+            {
+                _approvalQueue.Enqueue(req);
+            }
         });
+    }
+
+    private void OnPeerApprovalCancelled(PeerApprovalRequest req)
+    {
+        Dispatcher.BeginInvoke(() =>
+        {
+            if (ReferenceEquals(_pendingApproval, req))
+            {
+                ShowNextQueuedApproval();
+                return;
+            }
+
+            if (_approvalQueue.Count > 0)
+            {
+                var remaining = _approvalQueue.Where(x => !ReferenceEquals(x, req)).ToList();
+                _approvalQueue.Clear();
+                foreach (var item in remaining) _approvalQueue.Enqueue(item);
+            }
+        });
+    }
+
+    private void ShowApprovalPrompt(PeerApprovalRequest req)
+    {
+        _pendingApproval = req;
+        var icon = req.Platform == "windows" ? "💻" : "📱";
+        var fpLine = !string.IsNullOrWhiteSpace(req.Fingerprint)
+            ? $"\n\nPeer Fingerprint: {req.Fingerprint}\nYour Fingerprint: {App.StorageSettings.GetOwnIdentityFingerprint()}"
+            : "";
+        ApprovalPromptText.Text = $"Allow connection from {icon} {req.DeviceName} ({req.Platform})?{fpLine}\n\nApproving pins this identity key in Trusted Devices.";
+        ApprovalOverlay.Visibility = Visibility.Visible;
+    }
+
+    private void ShowNextQueuedApproval()
+    {
+        while (_approvalQueue.Count > 0)
+        {
+            var next = _approvalQueue.Dequeue();
+            if (!next.Decision.Task.IsCompleted)
+            {
+                ShowApprovalPrompt(next);
+                return;
+            }
+        }
+        _pendingApproval = null;
+        ApprovalOverlay.Visibility = Visibility.Collapsed;
     }
 
     private void ApprovalApprove_Click(object sender, RoutedEventArgs e)
     {
-        ApprovalOverlay.Visibility = Visibility.Collapsed;
-        _pendingApproval?.Decision.TrySetResult(true);
-        _pendingApproval = null;
+        var current = _pendingApproval;
+        ShowNextQueuedApproval();
+        current?.Decision.TrySetResult(true);
     }
 
     private void ApprovalDecline_Click(object sender, RoutedEventArgs e)
     {
-        ApprovalOverlay.Visibility = Visibility.Collapsed;
-        _pendingApproval?.Decision.TrySetResult(false);
-        _pendingApproval = null;
+        var current = _pendingApproval;
+        ShowNextQueuedApproval();
+        current?.Decision.TrySetResult(false);
     }
 
     // ─── Direct IP Dialog ───────────────────────────────────────────────
@@ -598,12 +692,85 @@ public partial class MainWindow : Window
         else if (e.Key == Key.Escape) DirectIpCancel_Click(sender, e);
     }
 
+    // ─── Notifications Drawer (Session RAM Only) ────────────────────────
+
+    private void OnNotificationHistoryChanged()
+    {
+        Dispatcher.BeginInvoke(RefreshNotificationDrawer);
+    }
+
+    private void RefreshNotificationDrawer()
+    {
+        if (NotificationsOverlay.Visibility == Visibility.Visible)
+        {
+            App.NotificationEngine.MarkDrawerRead();
+        }
+        var items = App.NotificationEngine.GetHistorySnapshot();
+        _notificationItems.Clear();
+        foreach (var item in items)
+            _notificationItems.Add(item);
+
+        NotificationsEmptyText.Visibility = _notificationItems.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
+        NotificationsUnreadDot.Visibility = (App.NotificationEngine.UnreadCount > 0 && NotificationsOverlay.Visibility != Visibility.Visible)
+            ? Visibility.Visible
+            : Visibility.Collapsed;
+    }
+
+    private void NotificationsBtn_Click(object sender, RoutedEventArgs e)
+    {
+        App.NotificationEngine.MarkDrawerRead();
+        NotificationsOverlay.Visibility = Visibility.Visible;
+        RefreshNotificationDrawer();
+    }
+
+    private void NotificationsClose_Click(object sender, RoutedEventArgs e)
+    {
+        NotificationsOverlay.Visibility = Visibility.Collapsed;
+        App.NotificationEngine.MarkDrawerRead();
+        RefreshNotificationDrawer();
+    }
+
+    private void NotificationsClear_Click(object sender, RoutedEventArgs e)
+    {
+        App.NotificationEngine.ClearDrawer();
+        RefreshNotificationDrawer();
+    }
+
+    private void NotificationCopy_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is Button btn && btn.Tag is string text && !string.IsNullOrEmpty(text))
+        {
+            if (App.SyncEngine.CopyToClipboardSafely(text))
+            {
+                ShowSnackbar("Copied notification text ✓", isSuccess: true);
+            }
+            else
+            {
+                ShowSnackbar("Clipboard locked by another app", isSuccess: false);
+            }
+        }
+    }
+
+    // ─── Help & Feature Guide Dialog ────────────────────────────────────
+
+    private void HelpBtn_Click(object sender, RoutedEventArgs e)
+    {
+        HelpOverlay.Visibility = Visibility.Visible;
+    }
+
+    private void HelpClose_Click(object sender, RoutedEventArgs e)
+    {
+        HelpOverlay.Visibility = Visibility.Collapsed;
+    }
+
     // ─── Settings Dialog ────────────────────────────────────────────────
 
     private void SettingsBtn_Click(object sender, RoutedEventArgs e)
     {
         DeviceNameInput.Text = App.StorageSettings?.DisplayName ?? Environment.MachineName;
         SettingsDownloadPath.Text = App.StorageSettings?.DownloadFolder ?? "";
+        SettingsFingerprintText.Text = App.StorageSettings?.GetOwnIdentityFingerprint() ?? "";
+        SettingsNotificationsCheckBox.IsChecked = App.StorageSettings?.NotificationsEnabled ?? true;
         RefreshTrustedDevices();
         SettingsOverlay.Visibility = Visibility.Visible;
         DeviceNameInput.Focus();
@@ -643,6 +810,8 @@ public partial class MainWindow : Window
         var name = DeviceNameInput.Text.Trim();
         if (!string.IsNullOrEmpty(name) && App.StorageSettings != null)
             App.StorageSettings.DisplayName = name;
+        if (App.StorageSettings != null)
+            App.StorageSettings.NotificationsEnabled = SettingsNotificationsCheckBox.IsChecked == true;
         SettingsOverlay.Visibility = Visibility.Collapsed;
     }
 
@@ -680,5 +849,6 @@ public class TransferDisplayItem
     public Brush DirectionColor { get; set; } = Brushes.White;
     public string TimeDisplay { get; set; } = "";
     public string IconText { get; set; } = "📄";
+    public string ActionLabel { get; set; } = "Open ↗";
     public string? LocalPath { get; set; }
 }

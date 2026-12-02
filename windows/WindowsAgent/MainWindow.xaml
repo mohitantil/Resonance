@@ -108,9 +108,21 @@
                 </Border>
                 <TextBlock Text="DeviceSync" FontSize="20" FontWeight="Bold" Foreground="#CDD6F4" VerticalAlignment="Center"/>
             </StackPanel>
-            <Button x:Name="SettingsBtn" Content="⚙" HorizontalAlignment="Right" VerticalAlignment="Center"
-                    Background="Transparent" Foreground="#A6ADC8" FontSize="18" BorderThickness="0"
-                    Cursor="Hand" Click="SettingsBtn_Click" ToolTip="App Settings"/>
+            <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" VerticalAlignment="Center">
+                <Button x:Name="NotificationsBtn" Background="Transparent" BorderThickness="0"
+                        Cursor="Hand" Click="NotificationsBtn_Click" ToolTip="Session Notifications"
+                        Margin="0,0,8,0" Padding="4,2">
+                    <Grid>
+                        <TextBlock Text="🔔" Foreground="#A6ADC8" FontSize="17" VerticalAlignment="Center"/>
+                        <Ellipse x:Name="NotificationsUnreadDot" Width="7" Height="7" Fill="#FAB387"
+                                 HorizontalAlignment="Right" VerticalAlignment="Top" Margin="0,1,-1,0"
+                                 Visibility="Collapsed"/>
+                    </Grid>
+                </Button>
+                <Button x:Name="SettingsBtn" Content="⚙" VerticalAlignment="Center"
+                        Background="Transparent" Foreground="#A6ADC8" FontSize="18" BorderThickness="0"
+                        Cursor="Hand" Click="SettingsBtn_Click" ToolTip="App Settings"/>
+            </StackPanel>
         </Grid>
 
         <!-- Connection Status -->
@@ -193,7 +205,7 @@
                                                    Foreground="#6C7086" Margin="0,2,0,0"/>
                                     </StackPanel>
                                     <TextBlock Grid.Column="2" Text="{Binding StatusDisplay}" FontSize="11"
-                                               Foreground="#A6E3A1" VerticalAlignment="Center" Margin="8,0"/>
+                                               Foreground="{Binding StatusColor}" VerticalAlignment="Center" Margin="8,0"/>
                                     <Button Grid.Column="3" Content="✕" FontSize="10" Padding="4,2"
                                             Background="Transparent" BorderThickness="0" Foreground="#6C7086"
                                             Cursor="Hand" VerticalAlignment="Center"
@@ -318,9 +330,40 @@
                 </Border>
 
                 <Grid Grid.Row="2" Margin="2,0,0,6">
-                    <TextBlock Text="📁 Transfer History" FontSize="12" Foreground="#A6ADC8" HorizontalAlignment="Left"/>
-                    <Button x:Name="SendToMenuBtn" Content="⚡ Add to Right-Click Menu" Style="{StaticResource SmallBtn}"
-                            HorizontalAlignment="Right" Click="OnRegisterSendToClicked"/>
+                    <TextBlock Text="📁 Transfer History" FontSize="12" Foreground="#A6ADC8" HorizontalAlignment="Left" VerticalAlignment="Center"/>
+                    <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" VerticalAlignment="Center">
+                        <Button x:Name="SendToMenuBtn" Content="⚡ Add to Right-Click Menu" Style="{StaticResource SmallBtn}"
+                                Click="OnRegisterSendToClicked"/>
+                        <Button x:Name="HelpBtn" Content="?" ToolTip="User Guide &amp; Transfer Limits"
+                                Click="HelpBtn_Click" Width="24" Height="24" Margin="6,0,0,0"
+                                FontSize="12" FontWeight="Bold" Foreground="#CDD6F4" Cursor="Hand">
+                            <Button.Style>
+                                <Style TargetType="Button">
+                                    <Setter Property="Background" Value="#45475A"/>
+                                    <Setter Property="BorderBrush" Value="#585B70"/>
+                                    <Setter Property="BorderThickness" Value="1"/>
+                                    <Setter Property="Template">
+                                        <Setter.Value>
+                                            <ControlTemplate TargetType="Button">
+                                                <Border x:Name="border" Background="{TemplateBinding Background}"
+                                                        BorderBrush="{TemplateBinding BorderBrush}"
+                                                        BorderThickness="{TemplateBinding BorderThickness}"
+                                                        CornerRadius="12">
+                                                    <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                                                </Border>
+                                                <ControlTemplate.Triggers>
+                                                    <Trigger Property="IsMouseOver" Value="True">
+                                                        <Setter TargetName="border" Property="Background" Value="#585B70"/>
+                                                        <Setter Property="Foreground" Value="#CBA6F7"/>
+                                                    </Trigger>
+                                                </ControlTemplate.Triggers>
+                                            </ControlTemplate>
+                                        </Setter.Value>
+                                    </Setter>
+                                </Style>
+                            </Button.Style>
+                        </Button>
+                    </StackPanel>
                 </Grid>
 
                 <Border Grid.Row="3" Background="#313244" CornerRadius="8" Padding="4">
@@ -350,7 +393,7 @@
                                             </StackPanel>
                                         </StackPanel>
 
-                                        <TextBlock Grid.Column="2" Text="Open ↗" FontSize="10" Foreground="#CBA6F7" VerticalAlignment="Center" Margin="6,0,0,0"/>
+                                        <TextBlock Grid.Column="2" Text="{Binding ActionLabel}" FontSize="10" Foreground="#CBA6F7" VerticalAlignment="Center" Margin="6,0,0,0"/>
                                     </Grid>
                                 </Border>
                             </DataTemplate>
@@ -473,51 +516,220 @@
             </Border>
         </Border>
 
+        <!-- Session Notifications Drawer Overlay (RAM Only) -->
+        <Border x:Name="NotificationsOverlay" Grid.Row="0" Grid.RowSpan="6" Background="#CC11111B"
+                CornerRadius="12" Visibility="Collapsed" Panel.ZIndex="101">
+            <Border Width="400" MaxHeight="560" Background="#1E1E2E" CornerRadius="12" Padding="18"
+                    BorderBrush="#313244" BorderThickness="1" HorizontalAlignment="Center" VerticalAlignment="Center">
+                <Grid>
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto"/>
+                        <RowDefinition Height="*"/>
+                        <RowDefinition Height="Auto"/>
+                    </Grid.RowDefinitions>
+                    <DockPanel Grid.Row="0" Margin="0,0,0,10">
+                        <StackPanel>
+                            <TextBlock Text="🔔 Notifications" FontSize="15" FontWeight="Bold" Foreground="#CDD6F4"/>
+                            <TextBlock Text="Read-only • kept in memory until app closes" FontSize="10" Foreground="#6C7086"/>
+                        </StackPanel>
+                        <Button Content="Clear All" Click="NotificationsClear_Click" HorizontalAlignment="Right"
+                                VerticalAlignment="Center" Background="Transparent" Foreground="#F38BA8"
+                                BorderBrush="#45475A" BorderThickness="1" Padding="10,4" FontSize="11" Cursor="Hand"/>
+                    </DockPanel>
+
+                    <Grid Grid.Row="1">
+                        <TextBlock x:Name="NotificationsEmptyText"
+                                   Text="No notifications mirrored during this session."
+                                   Foreground="#6C7086" FontSize="12" HorizontalAlignment="Center" VerticalAlignment="Center"
+                                   Margin="0,30"/>
+                        <ListBox x:Name="NotificationsList" Background="Transparent" BorderThickness="0"
+                                 MaxHeight="390" ScrollViewer.HorizontalScrollBarVisibility="Disabled">
+                            <ListBox.ItemContainerStyle>
+                                <Style TargetType="ListBoxItem">
+                                    <Setter Property="HorizontalContentAlignment" Value="Stretch"/>
+                                    <Setter Property="Padding" Value="0"/>
+                                    <Setter Property="Margin" Value="0,0,0,6"/>
+                                    <Setter Property="Background" Value="Transparent"/>
+                                </Style>
+                            </ListBox.ItemContainerStyle>
+                            <ListBox.ItemTemplate>
+                                <DataTemplate>
+                                    <Border Background="#313244" CornerRadius="8" Padding="10,8">
+                                        <Grid>
+                                            <Grid.ColumnDefinitions>
+                                                <ColumnDefinition Width="*"/>
+                                                <ColumnDefinition Width="Auto"/>
+                                            </Grid.ColumnDefinitions>
+                                            <StackPanel Grid.Column="0" Margin="0,0,8,0">
+                                                <StackPanel Orientation="Horizontal">
+                                                    <TextBlock Text="{Binding AppName}" Foreground="#89B4FA" FontSize="10" FontWeight="SemiBold"/>
+                                                    <TextBlock Text=" • " Foreground="#6C7086" FontSize="10"/>
+                                                    <TextBlock Text="{Binding TimeDisplay}" Foreground="#6C7086" FontSize="10"/>
+                                                </StackPanel>
+                                                <TextBlock Text="{Binding Title}" Foreground="#CDD6F4" FontSize="12" FontWeight="SemiBold"
+                                                           TextTrimming="CharacterEllipsis" Margin="0,2,0,0"/>
+                                                <TextBlock Text="{Binding Text}" Foreground="#A6ADC8" FontSize="11"
+                                                           TextWrapping="Wrap" MaxHeight="56" Margin="0,2,0,0"/>
+                                            </StackPanel>
+                                            <Button Grid.Column="1" Content="Copy" Tag="{Binding CopyPayload}"
+                                                    Click="NotificationCopy_Click" VerticalAlignment="Center"
+                                                    Background="#45475A" Foreground="#CBA6F7" BorderThickness="0"
+                                                    Padding="8,4" FontSize="11" Cursor="Hand"/>
+                                        </Grid>
+                                    </Border>
+                                </DataTemplate>
+                            </ListBox.ItemTemplate>
+                        </ListBox>
+                    </Grid>
+
+                    <Button Grid.Row="2" Content="Close" Click="NotificationsClose_Click" HorizontalAlignment="Right"
+                            Width="80" Height="30" Margin="0,10,0,0"
+                            Background="#313244" Foreground="#CDD6F4" BorderThickness="0" Cursor="Hand"/>
+                </Grid>
+            </Border>
+        </Border>
+
         <!-- Settings Dialog Overlay -->
         <Border x:Name="SettingsOverlay" Grid.Row="0" Grid.RowSpan="6" Background="#CC11111B"
                 CornerRadius="12" Visibility="Collapsed" Panel.ZIndex="102">
-            <Border Width="360" Background="#1E1E2E" CornerRadius="12" Padding="20"
+            <Border Width="370" MaxHeight="560" Background="#1E1E2E" CornerRadius="12" Padding="20"
                     BorderBrush="#313244" BorderThickness="1" HorizontalAlignment="Center" VerticalAlignment="Center">
-                <StackPanel>
-                    <TextBlock Text="⚙ Settings" FontSize="15" FontWeight="Bold" Foreground="#CDD6F4" Margin="0,0,0,12"/>
-                    <TextBlock Text="Device Display Name" FontSize="11" Foreground="#A6ADC8" Margin="0,0,0,4"/>
-                    <TextBox x:Name="DeviceNameInput" Background="#181825" Foreground="#CDD6F4"
-                             BorderBrush="#45475A" BorderThickness="1" Padding="8,6" FontSize="13" Margin="0,0,0,12"
-                             MaxLength="64"/>
-                    <TextBlock Text="Download Folder" FontSize="11" Foreground="#A6ADC8" Margin="0,0,0,4"/>
-                    <TextBlock x:Name="SettingsDownloadPath" FontSize="11" Foreground="#6C7086"
-                               TextWrapping="Wrap" Margin="0,0,0,12"/>
+                <ScrollViewer VerticalScrollBarVisibility="Auto" MaxHeight="520">
+                    <StackPanel>
+                        <TextBlock Text="⚙ Settings" FontSize="15" FontWeight="Bold" Foreground="#CDD6F4" Margin="0,0,0,12"/>
+                        <TextBlock Text="Device Display Name" FontSize="11" Foreground="#A6ADC8" Margin="0,0,0,4"/>
+                        <TextBox x:Name="DeviceNameInput" Background="#181825" Foreground="#CDD6F4"
+                                 BorderBrush="#45475A" BorderThickness="1" Padding="8,6" FontSize="13" Margin="0,0,0,10"
+                                 MaxLength="64"/>
+                        <TextBlock Text="Device Identity Fingerprint" FontSize="11" Foreground="#A6ADC8" Margin="0,0,0,2"/>
+                        <TextBlock x:Name="SettingsFingerprintText" FontSize="12" FontWeight="SemiBold" Foreground="#F9E2AF"
+                                   Margin="0,0,0,10"/>
 
-                    <TextBlock Text="Trusted Devices" FontSize="11" Foreground="#A6ADC8" Margin="0,0,0,4"/>
-                    <ListBox x:Name="TrustedDevicesList" Background="#181825" BorderBrush="#313244" BorderThickness="1"
-                             MaxHeight="130" Margin="0,0,0,14" ScrollViewer.HorizontalScrollBarVisibility="Disabled">
-                        <ListBox.ItemTemplate>
-                            <DataTemplate>
-                                <Grid Margin="4,3">
-                                    <Grid.ColumnDefinitions>
-                                        <ColumnDefinition Width="*"/>
-                                        <ColumnDefinition Width="Auto"/>
-                                    </Grid.ColumnDefinitions>
-                                    <StackPanel Grid.Column="0">
-                                        <TextBlock Text="{Binding DeviceName}" Foreground="#CDD6F4" FontSize="11" FontWeight="SemiBold"/>
-                                        <TextBlock Text="{Binding MetaLabel}" Foreground="#6C7086" FontSize="9"/>
-                                    </StackPanel>
-                                    <Button Grid.Column="1" Content="Revoke" Tag="{Binding DeviceId}" Click="RevokeTrustedDevice_Click"
-                                            Background="Transparent" Foreground="#F38BA8" BorderThickness="0" FontSize="11" Cursor="Hand"/>
-                                </Grid>
-                            </DataTemplate>
-                        </ListBox.ItemTemplate>
-                    </ListBox>
+                        <CheckBox x:Name="SettingsNotificationsCheckBox" Content="Show Android notification banners"
+                                  Foreground="#CDD6F4" FontSize="12" Margin="0,0,0,10"/>
 
-                    <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
-                        <Button Content="Cancel" Click="SettingsCancel_Click" Width="80" Height="30"
-                                Background="Transparent" Foreground="#A6ADC8" BorderBrush="#45475A" BorderThickness="1"
-                                Margin="0,0,8,0" Cursor="Hand"/>
-                        <Button Content="Save" Click="SettingsSave_Click" Width="80" Height="30"
-                                Background="#CBA6F7" Foreground="#11111B" FontWeight="SemiBold" BorderThickness="0"
-                                Cursor="Hand"/>
+                        <TextBlock Text="Download Folder" FontSize="11" Foreground="#A6ADC8" Margin="0,0,0,4"/>
+                        <TextBlock x:Name="SettingsDownloadPath" FontSize="11" Foreground="#6C7086"
+                                   TextWrapping="Wrap" Margin="0,0,0,10"/>
+
+                        <TextBlock Text="Trusted Devices" FontSize="11" Foreground="#A6ADC8" Margin="0,0,0,4"/>
+                        <ListBox x:Name="TrustedDevicesList" Background="#181825" BorderBrush="#313244" BorderThickness="1"
+                                 MaxHeight="130" Margin="0,0,0,14" ScrollViewer.HorizontalScrollBarVisibility="Disabled">
+                            <ListBox.ItemTemplate>
+                                <DataTemplate>
+                                    <Grid Margin="4,3">
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="*"/>
+                                            <ColumnDefinition Width="Auto"/>
+                                        </Grid.ColumnDefinitions>
+                                        <StackPanel Grid.Column="0">
+                                            <TextBlock Text="{Binding DeviceName}" Foreground="#CDD6F4" FontSize="11" FontWeight="SemiBold"/>
+                                            <TextBlock Text="{Binding MetaLabel}" Foreground="#6C7086" FontSize="9"/>
+                                        </StackPanel>
+                                        <Button Grid.Column="1" Content="Revoke" Tag="{Binding DeviceId}" Click="RevokeTrustedDevice_Click"
+                                                Background="Transparent" Foreground="#F38BA8" BorderThickness="0" FontSize="11" Cursor="Hand"/>
+                                    </Grid>
+                                </DataTemplate>
+                            </ListBox.ItemTemplate>
+                        </ListBox>
+
+                        <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
+                            <Button Content="Cancel" Click="SettingsCancel_Click" Width="80" Height="30"
+                                    Background="Transparent" Foreground="#A6ADC8" BorderBrush="#45475A" BorderThickness="1"
+                                    Margin="0,0,8,0" Cursor="Hand"/>
+                            <Button Content="Save" Click="SettingsSave_Click" Width="80" Height="30"
+                                    Background="#CBA6F7" Foreground="#11111B" FontWeight="SemiBold" BorderThickness="0"
+                                    Cursor="Hand"/>
+                        </StackPanel>
                     </StackPanel>
-                </StackPanel>
+                </ScrollViewer>
+            </Border>
+        </Border>
+
+        <!-- Help & Feature Guide Overlay -->
+        <Border x:Name="HelpOverlay" Grid.Row="0" Grid.RowSpan="6" Background="#CC11111B"
+                CornerRadius="12" Visibility="Collapsed" Panel.ZIndex="104">
+            <Border Width="420" MaxHeight="590" Background="#1E1E2E" CornerRadius="12" Padding="20"
+                    BorderBrush="#313244" BorderThickness="1" HorizontalAlignment="Center" VerticalAlignment="Center">
+                <Grid>
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto"/>
+                        <RowDefinition Height="*"/>
+                        <RowDefinition Height="Auto"/>
+                    </Grid.RowDefinitions>
+
+                    <StackPanel Grid.Row="0" Margin="0,0,0,10">
+                        <TextBlock Text="❓ DeviceSync User Guide" FontSize="15" FontWeight="Bold" Foreground="#CDD6F4"/>
+                        <TextBlock Text="What DeviceSync can do and how to send files effortlessly." FontSize="11" Foreground="#A6ADC8" Margin="0,2,0,0"/>
+                    </StackPanel>
+
+                    <ScrollViewer Grid.Row="1" VerticalScrollBarVisibility="Auto" MaxHeight="440" Padding="0,0,6,0">
+                        <StackPanel>
+                            <Border Background="#313244" CornerRadius="8" Padding="12" Margin="0,0,0,10">
+                                <StackPanel>
+                                    <TextBlock Text="⚡ Right-Click &amp; Quick Send" FontSize="12" FontWeight="Bold" Foreground="#CBA6F7" Margin="0,0,0,6"/>
+                                    <TextBlock Text="1. Click '⚡ Add to Right-Click Menu' in Transfers once to enable File Explorer integration." FontSize="11" Foreground="#CDD6F4" TextWrapping="Wrap" Margin="0,0,0,4"/>
+                                    <TextBlock Text="2. Right-click any photo, video, document, or folder anywhere on your PC." FontSize="11" Foreground="#CDD6F4" TextWrapping="Wrap" Margin="0,0,0,4"/>
+                                    <TextBlock Text="3. Choose Show more options (Windows 11) → Send to → Send via DeviceSync to beam it to your phone." FontSize="11" Foreground="#CDD6F4" TextWrapping="Wrap" Margin="0,0,0,4"/>
+                                    <TextBlock Text="4. From Android, tap Share in any app and pick Send to PC (DeviceSync), or drop files directly onto this window." FontSize="11" Foreground="#A6ADC8" TextWrapping="Wrap"/>
+                                </StackPanel>
+                            </Border>
+
+                            <Border Background="#313244" CornerRadius="8" Padding="12" Margin="0,0,0,10">
+                                <StackPanel>
+                                    <TextBlock Text="📶 File Size Limits by Network" FontSize="12" FontWeight="Bold" Foreground="#A6E3A1" Margin="0,0,0,6"/>
+                                    <TextBlock Text="• Direct Mobile Hotspot (Up to 15 GB per file): Connect via phone hotspot for the fastest speeds on large videos and archives." FontSize="11" Foreground="#CDD6F4" TextWrapping="Wrap" Margin="0,0,0,4"/>
+                                    <TextBlock Text="• Shared Wi-Fi Network (Up to 5 GB per file): Send everyday files over Wi-Fi, with an optional hotspot tip above 500 MB." FontSize="11" Foreground="#CDD6F4" TextWrapping="Wrap"/>
+                                </StackPanel>
+                            </Border>
+
+                            <Border Background="#313244" CornerRadius="8" Padding="12" Margin="0,0,0,10">
+                                <StackPanel>
+                                    <TextBlock Text="🔗 Connecting Devices" FontSize="12" FontWeight="Bold" Foreground="#89B4FA" Margin="0,0,0,6"/>
+                                    <TextBlock Text="• Connects your Windows PC and Android phone directly over hotspot or shared Wi-Fi without cloud storage or internet." FontSize="11" Foreground="#CDD6F4" TextWrapping="Wrap" Margin="0,0,0,4"/>
+                                    <TextBlock Text="• Automatically discovers nearby devices and reconnects smoothly with peers you have already approved." FontSize="11" Foreground="#CDD6F4" TextWrapping="Wrap"/>
+                                </StackPanel>
+                            </Border>
+
+                            <Border Background="#313244" CornerRadius="8" Padding="12" Margin="0,0,0,10">
+                                <StackPanel>
+                                    <TextBlock Text="📁 File Transfers &amp; Storage" FontSize="12" FontWeight="Bold" Foreground="#FAB387" Margin="0,0,0,6"/>
+                                    <TextBlock Text="• Sends and receives photos, videos, documents, and entire folders in both directions with live progress." FontSize="11" Foreground="#CDD6F4" TextWrapping="Wrap" Margin="0,0,0,4"/>
+                                    <TextBlock Text="• Double-click any item in Transfer History to open it immediately, or change your save folder anytime." FontSize="11" Foreground="#CDD6F4" TextWrapping="Wrap"/>
+                                </StackPanel>
+                            </Border>
+
+                            <Border Background="#313244" CornerRadius="8" Padding="12" Margin="0,0,0,10">
+                                <StackPanel>
+                                    <TextBlock Text="📋 Clipboard Sync" FontSize="12" FontWeight="Bold" Foreground="#F9E2AF" Margin="0,0,0,6"/>
+                                    <TextBlock Text="• Syncs copied text and links seamlessly between your PC and phone whenever both are connected." FontSize="11" Foreground="#CDD6F4" TextWrapping="Wrap" Margin="0,0,0,4"/>
+                                    <TextBlock Text="• Keeps recent copied snippets in history so you can copy an older entry again with one click." FontSize="11" Foreground="#CDD6F4" TextWrapping="Wrap"/>
+                                </StackPanel>
+                            </Border>
+
+                            <Border Background="#313244" CornerRadius="8" Padding="12" Margin="0,0,0,10">
+                                <StackPanel>
+                                    <TextBlock Text="🔔 Notification Mirroring (Phone → PC)" FontSize="12" FontWeight="Bold" Foreground="#CBA6F7" Margin="0,0,0,6"/>
+                                    <TextBlock Text="• Shows new Android notifications on your Windows desktop as clean, read-only system pop-ups." FontSize="11" Foreground="#CDD6F4" TextWrapping="Wrap" Margin="0,0,0,4"/>
+                                    <TextBlock Text="• Collects alerts received during your session under the bell icon so you can review them or copy text anytime." FontSize="11" Foreground="#CDD6F4" TextWrapping="Wrap"/>
+                                </StackPanel>
+                            </Border>
+
+                            <Border Background="#313244" CornerRadius="8" Padding="12">
+                                <StackPanel>
+                                    <TextBlock Text="🛡️ Controls &amp; Privacy" FontSize="12" FontWeight="Bold" Foreground="#94E2D5" Margin="0,0,0,6"/>
+                                    <TextBlock Text="• Lets you toggle alert banners, choose which phone apps can mirror alerts, and remove trusted devices anytime in Settings." FontSize="11" Foreground="#CDD6F4" TextWrapping="Wrap" Margin="0,0,0,4"/>
+                                    <TextBlock Text="• Automatically clears mirrored session alerts whenever you close the desktop app." FontSize="11" Foreground="#CDD6F4" TextWrapping="Wrap"/>
+                                </StackPanel>
+                            </Border>
+                        </StackPanel>
+                    </ScrollViewer>
+
+                    <Button Grid.Row="2" Content="Got It" Click="HelpClose_Click" HorizontalAlignment="Right"
+                            Width="90" Height="30" Margin="0,12,0,0"
+                            Background="#CBA6F7" Foreground="#11111B" FontWeight="SemiBold" BorderThickness="0"
+                            Cursor="Hand"/>
+                </Grid>
             </Border>
         </Border>
 

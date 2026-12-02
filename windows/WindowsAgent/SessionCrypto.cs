@@ -119,6 +119,8 @@ namespace WindowsAgent
 
             var iv = Convert.FromBase64String(parts[0]);
             var combined = Convert.FromBase64String(parts[1]);
+            if (combined.Length < GcmTagLengthBytes)
+                throw new CryptographicException("Encrypted payload shorter than authentication tag");
 
             // Split combined into ciphertext + tag (last 16 bytes = tag)
             var ciphertext = new byte[combined.Length - GcmTagLengthBytes];
@@ -263,6 +265,112 @@ namespace WindowsAgent
             _localKeyPair = null;
             _sharedSecret = null;
             Debug.WriteLine("SessionCrypto: Session crypto state reset");
+        }
+
+        // ─── Persistent ECDSA P-256 Identity Pinning & Hashing ─────────────
+
+        /// <summary>
+        /// Generates a persistent NIST P-256 ECDSA identity keypair.
+        /// Returns (spkiPublicBase64, pkcs8PrivateBase64).
+        /// </summary>
+        public static (string PublicSpkiBase64, string PrivatePkcs8Base64) GenerateIdentityKeyPair()
+        {
+            using var ecdsa = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+            var pubB64 = Convert.ToBase64String(ecdsa.ExportSubjectPublicKeyInfo());
+            var privB64 = Convert.ToBase64String(ecdsa.ExportPkcs8PrivateKey());
+            return (pubB64, privB64);
+        }
+
+        /// <summary>
+        /// Signs UTF-8 transcript bytes using PKCS#8 P-256 ECDSA key in RFC 3279 ASN.1 DER format.
+        /// </summary>
+        public static string SignTranscript(string privatePkcs8Base64, string transcript)
+        {
+            var privBytes = Convert.FromBase64String(privatePkcs8Base64.Trim());
+            using var ecdsa = ECDsa.Create();
+            ecdsa.ImportPkcs8PrivateKey(privBytes, out _);
+            var sigBytes = ecdsa.SignData(
+                Encoding.UTF8.GetBytes(transcript),
+                HashAlgorithmName.SHA256,
+                DSASignatureFormat.Rfc3279DerSequence);
+            return Convert.ToBase64String(sigBytes);
+        }
+
+        /// <summary>
+        /// Verifies an RFC 3279 ASN.1 DER ECDSA signature against a Base64 X.509 SPKI P-256 public key.
+        /// Fails closed on invalid Base64, non-P-256 keys, or signature mismatch.
+        /// </summary>
+        public static bool VerifyTranscript(string spkiPublicBase64, string transcript, string sigBase64)
+        {
+            if (string.IsNullOrWhiteSpace(spkiPublicBase64) || string.IsNullOrWhiteSpace(sigBase64))
+                return false;
+
+            try
+            {
+                var pubBytes = Convert.FromBase64String(spkiPublicBase64.Trim());
+                var sigBytes = Convert.FromBase64String(sigBase64.Trim());
+                using var ecdsa = ECDsa.Create();
+                ecdsa.ImportSubjectPublicKeyInfo(pubBytes, out int bytesRead);
+                if (bytesRead != pubBytes.Length || ecdsa.KeySize != 256)
+                    return false;
+                var ecParams = ecdsa.ExportParameters(false);
+                if (!string.Equals(ecParams.Curve.Oid?.Value, "1.2.840.10045.3.1.7", StringComparison.Ordinal))
+                    return false;
+
+                return ecdsa.VerifyData(
+                    Encoding.UTF8.GetBytes(transcript),
+                    sigBytes,
+                    HashAlgorithmName.SHA256,
+                    DSASignatureFormat.Rfc3279DerSequence);
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        /// <summary>
+        /// Computes the 12-char uppercase SHA-256 fingerprint ("XXXX-XXXX-XXXX") over raw decoded X.509 SPKI DER bytes.
+        /// </summary>
+        public static string ComputeIdentityFingerprint(string spkiPublicBase64)
+        {
+            if (string.IsNullOrWhiteSpace(spkiPublicBase64))
+                return "0000-0000-0000";
+
+            try
+            {
+                var pubBytes = Convert.FromBase64String(spkiPublicBase64.Trim());
+                var digest = SHA256.HashData(pubBytes);
+                var hex = Convert.ToHexString(digest.AsSpan(0, 6));
+                return $"{hex[..4]}-{hex[4..8]}-{hex[8..12]}";
+            }
+            catch
+            {
+                return "0000-0000-0000";
+            }
+        }
+
+        /// <summary>
+        /// Canonical transcript string bound into key_exchange identity signatures.
+        /// </summary>
+        public static string BuildKeyExchangeTranscript(
+            string deviceId,
+            string platform,
+            string identityPubKey,
+            string ephPubKey,
+            string? networkMode = null)
+        {
+            var baseStr = $"devicesync-kx:v1:{deviceId}:{platform}:{identityPubKey}:{ephPubKey}";
+            return string.IsNullOrWhiteSpace(networkMode) ? baseStr : $"{baseStr}:{networkMode}";
+        }
+
+        /// <summary>
+        /// Computes lowercase hex SHA-256 digest of a UTF-8 string.
+        /// </summary>
+        public static string Sha256Hex(string input)
+        {
+            var hash = SHA256.HashData(Encoding.UTF8.GetBytes(input));
+            return Convert.ToHexStringLower(hash);
         }
     }
 }

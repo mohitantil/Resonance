@@ -36,7 +36,17 @@ import android.util.Log
 
 import androidx.core.app.NotificationCompat
 
+import com.example.devicesync.crypto.PeerTrustEvaluator
+
+import com.example.devicesync.crypto.PeerTrustOutcome
+
 import com.example.devicesync.crypto.SessionCrypto
+
+import kotlinx.coroutines.sync.Mutex
+
+import kotlinx.coroutines.sync.withLock
+
+import kotlin.time.Duration.Companion.seconds
 
 import com.example.devicesync.data.ClipboardRepository
 
@@ -109,9 +119,37 @@ class SyncForegroundService : Service() {
         @Volatile var deviceId: String = "",
         @Volatile var deviceName: String = "Peer",
         @Volatile var platform: String = "unknown",
-        @Volatile var isApproved: Boolean = false
+        @Volatile var isApproved: Boolean = false,
+        @Volatile var isHandshakePending: Boolean = false
 
-    )
+    ) {
+        val sendMutex: Mutex = Mutex()
+        private val sentIconPackages = LinkedHashSet<String>()
+
+        fun hasSentIconPackage(pkg: String): Boolean {
+            if (pkg.isBlank()) return true
+            synchronized(sentIconPackages) {
+                if (sentIconPackages.remove(pkg)) {
+                    sentIconPackages.add(pkg)
+                    return true
+                }
+                return false
+            }
+        }
+
+        fun markIconPackageSent(pkg: String) {
+            if (pkg.isBlank()) return
+            synchronized(sentIconPackages) {
+                if (!sentIconPackages.contains(pkg)) {
+                    while (sentIconPackages.size >= 50) {
+                        val eldest = sentIconPackages.iterator().next()
+                        sentIconPackages.remove(eldest)
+                    }
+                    sentIconPackages.add(pkg)
+                }
+            }
+        }
+    }
 
     data class ConnectionRequest(
 
@@ -120,6 +158,10 @@ class SyncForegroundService : Service() {
         val deviceId: String,
 
         val deviceName: String,
+
+        val platform: String = "unknown",
+
+        val fingerprint: String = "",
 
         val onResult: (Boolean) -> Unit
 
@@ -270,48 +312,88 @@ class SyncForegroundService : Service() {
             )
         }
 
-        /**
+        fun hasConnectedWindowsPeer(): Boolean {
+            if (_connectedClients.values.any { it.isApproved && it.crypto.isEstablished && it.platform.equals("windows", ignoreCase = true) }) {
+                return true
+            }
+            val client = peerClientManager ?: return false
+            return client.isAuthenticated && client.connectedPeerPlatform.equals("windows", ignoreCase = true)
+        }
 
-         * Sends an AES-256-GCM encrypted JSON payload ONLY to approved, key-exchanged clients.
-
-         * Never falls back to plaintext (fixes SEC-01 and SEC-03).
-
-         */
-
-        suspend fun sendEncryptedToAllClients(json: String) {
-            peerClientManager?.sendEncryptedPayload(json)
-            _connectedClients.values.forEach { clientSession ->
-
-                try {
-
-                    if (clientSession.isApproved && clientSession.crypto.isEstablished) {
-
+        private suspend fun sendEncryptedToClientSession(clientSession: ClientSession, json: String): Boolean {
+            if (!clientSession.isApproved || !clientSession.crypto.isEstablished) return false
+            return try {
+                val res = withTimeoutOrNull(4_000L) {
+                    clientSession.sendMutex.withLock {
+                        if (!clientSession.isApproved || !clientSession.crypto.isEstablished) return@withLock false
                         val encrypted = clientSession.crypto.encrypt(json)
-
-                        val envelope = _gson.toJson(
-
-                            mapOf(
-
-                                "type" to "encrypted",
-
-                                "payload" to encrypted
-
-                            )
-
-                        )
-
+                        val envelope = _gson.toJson(mapOf("type" to "encrypted", "payload" to encrypted))
                         clientSession.session.send(Frame.Text(envelope))
-
+                        true
                     }
+                }
+                res == true
+            } catch (e: Exception) {
+                Log.e(TAG, "Error sending encrypted frame to WebSocket client", e)
+                false
+            }
+        }
 
-                } catch (e: Exception) {
+        /**
+         * Sends an AES-256-GCM encrypted JSON payload ONLY to approved, key-exchanged clients.
+         * Never falls back to plaintext (fixes SEC-01 and SEC-03).
+         */
+        suspend fun sendEncryptedToAllClients(json: String) {
+            coroutineScope {
+                peerClientManager?.takeIf { it.isAuthenticated }?.let { client ->
+                    launch { client.sendEncryptedPayload(json) }
+                }
+                for (clientSession in _connectedClients.values) {
+                    if (clientSession.isApproved && clientSession.crypto.isEstablished) {
+                        launch { sendEncryptedToClientSession(clientSession, json) }
+                    }
+                }
+            }
+        }
 
-                    Log.e(TAG, "Error sending encrypted frame to WebSocket client", e)
-
+        /**
+         * Sends a notification payload ONLY to authenticated peers whose verified platform is "windows".
+         * Includes iconBase64 only on the first alert for that package in each individual session.
+         */
+        suspend fun sendNotificationToWindowsPeers(
+            packageName: String,
+            buildPayloadJson: (includeIcon: Boolean) -> String
+        ) {
+            coroutineScope {
+                val client = peerClientManager
+                if (client != null && client.isAuthenticated && client.connectedPeerPlatform.equals("windows", ignoreCase = true)) {
+                    launch {
+                        val needIcon = packageName.isNotBlank() && !client.hasSentIconPackage(packageName)
+                        val json = buildPayloadJson(needIcon)
+                        if (client.sendEncryptedPayload(json) && needIcon) {
+                            client.markIconPackageSent(packageName)
+                        }
+                    }
                 }
 
+                for (clientSession in _connectedClients.values) {
+                    if (clientSession.isApproved && clientSession.crypto.isEstablished && clientSession.platform.equals("windows", ignoreCase = true)) {
+                        launch {
+                            val needIcon = packageName.isNotBlank() && !clientSession.hasSentIconPackage(packageName)
+                            val json = buildPayloadJson(needIcon)
+                            if (sendEncryptedToClientSession(clientSession, json) && needIcon) {
+                                clientSession.markIconPackageSent(packageName)
+                            }
+                        }
+                    }
+                }
             }
+        }
 
+        suspend fun sendNotificationDismissedToWindowsPeers(key: String) {
+            if (key.isBlank()) return
+            val json = _gson.toJson(mapOf("type" to "notification_dismissed", "key" to key))
+            sendNotificationToWindowsPeers("") { json }
         }
 
         fun notifyFilesAvailable(transfers: List<FileTransferManager.TransferInfo>) {
@@ -472,6 +554,8 @@ class SyncForegroundService : Service() {
             },
             onNotificationUpdate = { msg -> updateNotification(msg) },
             onFileReceivedNotify = { name, uri, mime, peerName -> showFileReceivedNotification(name, uri, mime, peerName) },
+            requestApproval = { sid, did, dname, plat, fp -> requestUserApproval(sid, did, dname, plat, fp) },
+            onCancelApproval = { sid -> cancelPendingApproval(sid) },
             onStateChanged = { refreshConnectedPeerLabel() }
         )
         startBackgroundKeepaliveLoop()
@@ -479,6 +563,11 @@ class SyncForegroundService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int = START_STICKY
+
+    override fun onTimeout(startId: Int, fgsType: Int) {
+        Log.w(TAG, "Foreground service timeout reached for type $fgsType; stopping cleanly")
+        stopSelf()
+    }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -581,11 +670,28 @@ class SyncForegroundService : Service() {
         serviceScope.launch(Dispatchers.IO) {
             var deferCount = 0
             var sweepCycle = 0
+            var lastNetSignature = ""
             val myId = StoragePreferences.getOrCreateDeviceId(applicationContext)
             while (isActive) {
                 delay(8_000L)
                 val client = peerClientManager ?: continue
-                if (connectedClientsCount > 0 || client.isConnected || client.isAuthenticated || client.manuallyDisconnected || client.wasRejectedByPeer) {
+                val currentNetSig = try {
+                    val snap = collectRuntimeNetworkSnapshot(applicationContext)
+                    snap.interfaces.joinToString(";") { it.name + ":" + it.ipv4Addresses.joinToString(",") { c -> "${c.address}/${c.prefixLength}" } }
+                } catch (_: Exception) { "" }
+                if (currentNetSig != lastNetSignature && lastNetSignature.isNotEmpty()) {
+                    client.resetRejection()
+                }
+                lastNetSignature = currentNetSig
+
+                if (connectedClientsCount > 0 ||
+                    _connectedClients.values.any { it.isHandshakePending } ||
+                    pendingConnectionRequest.value != null ||
+                    client.isConnected ||
+                    client.isAuthenticated ||
+                    client.manuallyDisconnected ||
+                    client.wasRejectedByPeer
+                ) {
                     deferCount = 0
                     sweepCycle = 0
                     continue
@@ -712,7 +818,11 @@ class SyncForegroundService : Service() {
 
                 server = embeddedServer(Netty, port = PORT, host = "0.0.0.0") {
 
-                    install(WebSockets)
+                    install(WebSockets) {
+                        pingPeriod = 25.seconds
+                        timeout = 75.seconds
+                        maxFrameSize = 1_048_576L
+                    }
 
                     routing {
 
@@ -810,6 +920,16 @@ class SyncForegroundService : Service() {
                             val info = FileTransferManager.getTransfer(token) ?: run {
 
                                 call.respondText("""{"error":"not found"}""", ContentType.Application.Json, HttpStatusCode.NotFound)
+
+                                return@get
+
+                            }
+
+                            val maxForSession = FileTransferManager.maxTransferBytesForNetwork(clientSession.isHotspot)
+
+                            if (info.size > maxForSession) {
+
+                                call.respondText("""{"error":"file exceeds network transfer limit"}""", ContentType.Application.Json, HttpStatusCode.PayloadTooLarge)
 
                                 return@get
 
@@ -989,7 +1109,11 @@ class SyncForegroundService : Service() {
 
                                 if (info != null) {
 
-                                    updateNotification(if (succeeded) "Sent: ${info.fileName} ✓" else "Send failed: ${info.fileName}")
+                                    val msg = if (succeeded) "Sent: ${info.fileName} ✓" else "Send failed: ${info.fileName}"
+                                    updateNotification(msg)
+                                    if (!succeeded) {
+                                        FileTransferManager.reportTransferFailure(msg)
+                                    }
 
                                 }
 
@@ -1021,7 +1145,9 @@ class SyncForegroundService : Service() {
 
                             }
 
-                            val sizeValidation = validateUploadFileSize(call.request.header("X-File-Size"))
+                            val maxForSession = FileTransferManager.maxTransferBytesForNetwork(clientSession.isHotspot)
+
+                            val sizeValidation = validateUploadFileSize(call.request.header("X-File-Size"), maxTransferBytes = maxForSession)
 
                             if (sizeValidation is UploadSizeValidation.Invalid) {
 
@@ -1119,7 +1245,7 @@ class SyncForegroundService : Service() {
 
                             var lastNotifiedTimeMs = 0L
 
-                            val maxAllowedBytes = minOf(fileSize, FileTransferManager.MAX_TRANSFER_BYTES)
+                            val maxAllowedBytes = minOf(fileSize, maxForSession)
 
                             try {
 
@@ -1173,7 +1299,7 @@ class SyncForegroundService : Service() {
 
                                                     expectedSize = fileSize,
 
-                                                    maxTransferBytes = FileTransferManager.MAX_TRANSFER_BYTES,
+                                                    maxTransferBytes = maxForSession,
 
                                                     onBytesCopied = onProgress
 
@@ -1227,7 +1353,9 @@ class SyncForegroundService : Service() {
 
                                 transferRepo.updateTransferStatus(transferId, "failed", null)
 
-                                updateNotification("Receive failed: $fileName")
+                                val failMsg = "Receive failed: $fileName"
+                                updateNotification(failMsg)
+                                FileTransferManager.reportTransferFailure(failMsg)
 
                                 val status = when (e) {
 
@@ -1361,120 +1489,79 @@ class SyncForegroundService : Service() {
         when (type) {
 
             "key_exchange" -> {
+                if (isDecrypted || clientSession.isApproved || clientSession.isHandshakePending) return
 
-                val remotePubKey = jsonObj.get("pubKey")?.asString ?: return
-
-                val deviceId = jsonObj.get("deviceId")?.asString ?: "unknown"
-
+                val remotePubKey = jsonObj.get("pubKey")?.asString ?: ""
+                val deviceId = (jsonObj.get("deviceId")?.asString ?: "").trim()
                 val deviceName = jsonObj.get("deviceName")?.asString ?: "Unknown Peer"
                 val platform = jsonObj.get("platform")?.asString ?: "unknown"
-                clientSession.deviceId = deviceId
-                clientSession.deviceName = deviceName
-                clientSession.platform = platform
+                val identityPubKey = jsonObj.get("identityPubKey")?.asString ?: ""
+                val keySig = jsonObj.get("keySig")?.asString ?: ""
 
-                // Split-brain guard if outbound PeerClientManager is simultaneously connected to same deviceId
-                val outbound = peerClientManager
-                if (outbound != null && outbound.isConnected && outbound.connectedPeerDeviceId == deviceId) {
-                    val myId = StoragePreferences.getOrCreateDeviceId(applicationContext)
-                    if (myId < deviceId) {
-                        clientSession.session.close(CloseReason(CloseReason.Codes.NORMAL, "Deterministic client tie-breaker"))
+                val pinned = if (deviceId.isNotBlank()) trustedDeviceDao.getById(deviceId) else null
+                when (val outcome = PeerTrustEvaluator.evaluateKeyExchange(
+                    deviceId = deviceId,
+                    platform = platform,
+                    ephPubKey = remotePubKey,
+                    identityPubKey = identityPubKey,
+                    keySig = keySig,
+                    networkMode = null,
+                    pinnedRecord = pinned
+                )) {
+                    is PeerTrustOutcome.Rejected -> {
+                        Log.w(TAG, "Rejected inbound key_exchange ($sessionId): ${outcome.reason}")
+                        clientSession.session.close(CloseReason(CloseReason.Codes.VIOLATED_POLICY, outcome.reason))
                         return
-                    } else {
-                        outbound.disconnect(manual = false)
                     }
-                }
-
-                val isTrusted = trustedDeviceDao.countById(deviceId) > 0
-
-                if (!isTrusted) {
-
-                    // Decline any stale superseded request before replacing
-
-                    pendingConnectionRequest.value?.onResult?.invoke(false)
-
-                    val deferred = CompletableDeferred<Boolean>()
-
-                    pendingConnectionRequest.value = ConnectionRequest(sessionId, deviceId, deviceName) { result ->
-
-                        deferred.complete(result)
-
-                        if (pendingConnectionRequest.value?.sessionId == sessionId) {
-
-                            pendingConnectionRequest.value = null
-
-                        }
-
-                    }
-
-                    showConnectionRequestNotification(deviceName)
-                    val approved = try {
-                        withTimeoutOrNull(60_000L) { deferred.await() } ?: false
-                    } finally {
-                        cancelConnectionRequestNotification()
-                    }
-
-                    if (!approved) {
-
-                        clientSession.session.close(CloseReason(CloseReason.Codes.VIOLATED_POLICY, "Connection rejected"))
-
-                        return
-
-                    }
-
-                    trustedDeviceDao.insert(
-
-                        TrustedDevice(
-
-                            deviceId = deviceId,
-
-                            deviceName = deviceName,
-
-                            approvedAt = System.currentTimeMillis()
-
+                    is PeerTrustOutcome.Trusted -> {
+                        if (shouldDropForSplitBrain(clientSession, deviceId)) return
+                        trustedDeviceDao.insert(
+                            TrustedDevice(
+                                deviceId = deviceId,
+                                deviceName = deviceName,
+                                approvedAt = System.currentTimeMillis(),
+                                platform = outcome.normalizedPlatform,
+                                identityKey = identityPubKey
+                            )
                         )
-
-                    )
-
+                        completeInboundKeyExchange(sessionId, clientSession, deviceId, deviceName, outcome.normalizedPlatform, remotePubKey)
+                    }
+                    is PeerTrustOutcome.NeedsApproval -> {
+                        clientSession.isHandshakePending = true
+                        serviceScope.launch {
+                            try {
+                                val approved = requestUserApproval(sessionId, deviceId, deviceName, outcome.normalizedPlatform, outcome.fingerprint)
+                                if (!approved || connectedClients[sessionId] !== clientSession) {
+                                    clientSession.session.close(CloseReason(CloseReason.Codes.VIOLATED_POLICY, "Connection rejected"))
+                                    return@launch
+                                }
+                                if (shouldDropForSplitBrain(clientSession, deviceId)) return@launch
+                                trustedDeviceDao.insert(
+                                    TrustedDevice(
+                                        deviceId = deviceId,
+                                        deviceName = deviceName,
+                                        approvedAt = System.currentTimeMillis(),
+                                        platform = outcome.normalizedPlatform,
+                                        identityKey = identityPubKey
+                                    )
+                                )
+                                completeInboundKeyExchange(sessionId, clientSession, deviceId, deviceName, outcome.normalizedPlatform, remotePubKey)
+                            } catch (e: Exception) {
+                                Log.e(TAG, "Inbound approval failed for $sessionId", e)
+                                try { clientSession.session.close(CloseReason(CloseReason.Codes.VIOLATED_POLICY, "Handshake error")) } catch (_: Exception) {}
+                            } finally {
+                                clientSession.isHandshakePending = false
+                            }
+                        }
+                    }
                 }
-
-                clientSession.crypto.generateKeyPair()
-
-                clientSession.crypto.deriveSharedSecret(remotePubKey)
-
-                clientSession.isApproved = true
-
-                val response = gson.toJson(
-
-                    mapOf(
-
-                        "type" to "key_exchange",
-
-                        "pubKey" to clientSession.crypto.getPublicKeyBase64(),
-
-                        "sessionToken" to clientSession.sessionToken,
-
-                        "networkMode" to if (clientSession.isHotspot) "HOTSPOT_DIRECT" else "SHARED_WIFI_LAN",
-                        "deviceId" to StoragePreferences.getOrCreateDeviceId(applicationContext),
-                        "deviceName" to StoragePreferences.getDeviceName(applicationContext),
-                        "platform" to "android"
-                    )
-
-                )
-
-                clientSession.session.send(Frame.Text(response))
-
-                Log.i(TAG, "Key exchange completed with session $sessionId (hotspot=${clientSession.isHotspot})")
-
-                updateNotification("🔒 Connected to ${clientSession.deviceName}")
-                refreshConnectedPeerLabel()
-
             }
 
             "encrypted" -> {
 
-                if (!clientSession.isApproved || !clientSession.crypto.isEstablished) {
+                if (isDecrypted || !clientSession.isApproved || !clientSession.crypto.isEstablished) {
 
-                    Log.w(TAG, "Rejected encrypted frame on unauthenticated session")
+                    Log.w(TAG, "Rejected encrypted frame on session $sessionId (isDecrypted=$isDecrypted)")
 
                     return
 
@@ -1482,10 +1569,20 @@ class SyncForegroundService : Service() {
 
                 val encryptedPayload = jsonObj.get("payload")?.asString ?: return
 
-                val decrypted = clientSession.crypto.decrypt(encryptedPayload)
+                val decrypted = try {
+                    clientSession.crypto.decrypt(encryptedPayload)
+                } catch (e: Exception) {
+                    Log.w(TAG, "Decrypt failed on session $sessionId: ${e.message}")
+                    return
+                }
 
                 routeMessage(sessionId, decrypted, isDecrypted = true)
 
+            }
+
+            "notification", "notification_dismissed" -> {
+                // Strictly one-way (Android -> Windows); ignore any inbound notification packets safely
+                Log.d(TAG, "Ignoring inbound $type packet on Android host")
             }
 
             "clipboard" -> {
@@ -1504,7 +1601,9 @@ class SyncForegroundService : Service() {
 
                 val pong = gson.toJson(mapOf("type" to "pong"))
 
-                clientSession.session.send(Frame.Text(pong))
+                clientSession.sendMutex.withLock {
+                    clientSession.session.send(Frame.Text(pong))
+                }
 
             }
 
@@ -1758,7 +1857,108 @@ class SyncForegroundService : Service() {
 
     }
 
-    private fun showConnectionRequestNotification(deviceName: String) {
+    private suspend fun shouldDropForSplitBrain(clientSession: ClientSession, deviceId: String): Boolean {
+        val outbound = peerClientManager
+        if (outbound != null && outbound.isConnected && outbound.connectedPeerDeviceId == deviceId) {
+            val myId = StoragePreferences.getOrCreateDeviceId(applicationContext)
+            if (myId < deviceId) {
+                clientSession.session.close(CloseReason(CloseReason.Codes.NORMAL, "Deterministic client tie-breaker"))
+                return true
+            } else {
+                outbound.disconnect(manual = false)
+            }
+        }
+        return false
+    }
+
+    private suspend fun completeInboundKeyExchange(
+        sessionId: String,
+        clientSession: ClientSession,
+        deviceId: String,
+        deviceName: String,
+        normalizedPlatform: String,
+        remotePubKey: String
+    ) {
+        clientSession.deviceId = deviceId
+        clientSession.deviceName = deviceName
+        clientSession.platform = normalizedPlatform
+        clientSession.crypto.generateKeyPair()
+        clientSession.crypto.deriveSharedSecret(remotePubKey)
+
+        val ephPub = clientSession.crypto.getPublicKeyBase64()
+        val netMode = if (clientSession.isHotspot) "HOTSPOT_DIRECT" else "SHARED_WIFI_LAN"
+        val myId = StoragePreferences.getOrCreateDeviceId(applicationContext)
+        val (idPub, idPriv) = StoragePreferences.getOrCreateIdentityKeyPair(applicationContext)
+        val transcript = SessionCrypto.buildKeyExchangeTranscript(myId, "android", idPub, ephPub, netMode)
+        val keySig = SessionCrypto.signTranscript(idPriv, transcript)
+
+        val response = gson.toJson(
+            mapOf(
+                "type" to "key_exchange",
+                "pubKey" to ephPub,
+                "identityPubKey" to idPub,
+                "keySig" to keySig,
+                "sessionToken" to clientSession.sessionToken,
+                "networkMode" to netMode,
+                "deviceId" to myId,
+                "deviceName" to StoragePreferences.getDeviceName(applicationContext),
+                "platform" to "android"
+            )
+        )
+
+        clientSession.sendMutex.withLock {
+            clientSession.isApproved = true
+            clientSession.session.send(Frame.Text(response))
+        }
+
+        Log.i(TAG, "Key exchange completed with session $sessionId (hotspot=${clientSession.isHotspot}, platform=$normalizedPlatform)")
+        updateNotification("🔒 Connected to ${clientSession.deviceName}")
+        refreshConnectedPeerLabel()
+    }
+
+    private suspend fun requestUserApproval(
+        sessionId: String,
+        deviceId: String,
+        deviceName: String,
+        platform: String,
+        fingerprint: String
+    ): Boolean {
+        pendingConnectionRequest.value?.onResult?.invoke(false)
+        val deferred = CompletableDeferred<Boolean>()
+        pendingConnectionRequest.value = ConnectionRequest(
+            sessionId = sessionId,
+            deviceId = deviceId,
+            deviceName = deviceName,
+            platform = platform,
+            fingerprint = fingerprint
+        ) { result ->
+            deferred.complete(result)
+            if (pendingConnectionRequest.value?.sessionId == sessionId) {
+                pendingConnectionRequest.value = null
+            }
+        }
+
+        showConnectionRequestNotification(deviceName, fingerprint)
+        return try {
+            withTimeoutOrNull(60_000L) { deferred.await() } ?: false
+        } finally {
+            cancelPendingApproval(sessionId)
+            cancelConnectionRequestNotification()
+        }
+    }
+
+    private fun cancelPendingApproval(sessionId: String) {
+        val current = pendingConnectionRequest.value
+        if (current != null && current.sessionId == sessionId) {
+            current.onResult(false)
+            if (pendingConnectionRequest.value?.sessionId == sessionId) {
+                pendingConnectionRequest.value = null
+            }
+        }
+        cancelConnectionRequestNotification()
+    }
+
+    private fun showConnectionRequestNotification(deviceName: String, fingerprint: String = "") {
         val openAppIntent = Intent(this, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
         }
@@ -1766,9 +1966,14 @@ class SyncForegroundService : Service() {
             this, 3, openAppIntent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
+        val detail = if (fingerprint.isNotBlank()) {
+            "$deviceName (Key: $fingerprint) wants to pair — tap to Approve or Decline"
+        } else {
+            "$deviceName wants to pair — tap to Approve or Decline"
+        }
         val notification = NotificationCompat.Builder(this, CLIPBOARD_CHANNEL_ID)
             .setContentTitle("🔗 Connection Request")
-            .setContentText("$deviceName wants to pair — tap to Approve or Decline")
+            .setContentText(detail)
             .setSmallIcon(android.R.drawable.ic_menu_share)
             .setContentIntent(pendingOpenAppIntent)
             .setPriority(NotificationCompat.PRIORITY_HIGH)

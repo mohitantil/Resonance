@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 
 using System.Collections.Generic;
 
@@ -90,6 +90,8 @@ namespace WindowsAgent
 
                 OnPropertyChanged(nameof(StatusDisplay));
 
+                OnPropertyChanged(nameof(StatusColor));
+
                 OnPropertyChanged(nameof(IsActive));
 
                 OnPropertyChanged(nameof(ProgressText));
@@ -176,6 +178,13 @@ namespace WindowsAgent
 
         };
 
+        public string StatusColor => Status switch
+        {
+            TransferStatus.Failed   => "#F38BA8",
+            TransferStatus.Retrying => "#F9E2AF",
+            _                       => "#A6E3A1"
+        };
+
         public string ProgressText => Status is TransferStatus.InProgress or TransferStatus.Pending
 
             ? $"{FormatBytes(TransferredBytes)} / {FormatBytes(TotalBytes)}"
@@ -259,6 +268,8 @@ namespace WindowsAgent
         public event Action<string>? StatusChanged;
 
         public event Action<bool>? ActiveStateChanged;
+
+        public event Action<TransferQueueItem>? TransferFailed;
 
 
 
@@ -374,11 +385,29 @@ namespace WindowsAgent
 
 
 
-            var oversize = expandedFiles.FirstOrDefault(f => f.Length > FileUploader.MaxTransferBytes);
+            bool hasConnectedPeer = App.SyncEngine.IsConnected || (App.PeerServer != null && App.PeerServer.ConnectedClientsCount > 0);
+
+            bool isHotspot = App.SyncEngine.IsConnected ? App.SyncEngine.IsHotspotMode : (App.PeerServer != null && App.PeerServer.AreAllClientsOnHotspot);
+
+            long maxLimit = hasConnectedPeer
+
+                ? FileUploader.GetMaxTransferBytes(isHotspot)
+
+                : FileUploader.MaxHotspotTransferBytes;
+
+
+
+            var oversize = expandedFiles.FirstOrDefault(f => f.Length > maxLimit);
 
             if (oversize.Path != null)
 
             {
+
+                string limitMsg = hasConnectedPeer && !isHotspot
+
+                    ? $"'{oversize.Name}' exceeds the 5 GB limit for Shared Wi-Fi.\n\nSwitch to Direct Hotspot Mode to send files up to 15 GB."
+
+                    : $"'{oversize.Name}' exceeds the 15 GB maximum transfer limit for Direct Hotspot.";
 
                 Application.Current?.Dispatcher.Invoke(() =>
 
@@ -386,7 +415,7 @@ namespace WindowsAgent
 
                     MessageBox.Show(
 
-                        $"'{oversize.Name}' exceeds the 5 GB maximum transfer limit.",
+                        limitMsg,
 
                         "DeviceSync — File Too Large",
 
@@ -402,7 +431,6 @@ namespace WindowsAgent
 
 
 
-            bool isHotspot = App.SyncEngine.IsConnected ? App.SyncEngine.IsHotspotMode : (App.PeerServer != null && App.PeerServer.AreAllClientsOnHotspot);
             if (!isHotspot && totalBatchBytes > FileUploader.WifiSafeEncryptedThreshold)
 
             {
@@ -478,93 +506,55 @@ namespace WindowsAgent
 
 
         public void EnqueueDownloads(IEnumerable<TransferInfo> transfers)
-
         {
-
             var items = new List<TransferQueueItem>();
-
-            Application.Current?.Dispatcher.Invoke(() =>
-
+            void Populate()
             {
-
                 foreach (var t in transfers)
-
                 {
-
                     var item = new TransferQueueItem
-
                     {
-
                         FileName      = t.FileName,
-
                         Direction     = "Download",
-
                         MimeType      = t.MimeType,
-
                         DownloadToken = t.Token,
-
                         TotalBytes    = t.Size
-
                     };
-
                     Items.Add(item);
-
                     items.Add(item);
-
                 }
-
-            });
-
-            NotifyActiveState();
-
-            _ = ProcessItemsAsync(items);
-
-        }
-
-
-
-        public void Cancel(string itemId)
-
-        {
-
-            var item = Items.FirstOrDefault(i => i.Id == itemId);
-
-            if (item != null && item.Status != TransferStatus.Done)
-
-            {
-
-                var wasPendingDownload = item.Status == TransferStatus.Pending &&
-
-                                         item.Direction == "Download" &&
-
-                                         item.DownloadToken != null;
-
-
-
-                item.Status = TransferStatus.Failed;
-
-                item.CompletedAtUtc = DateTime.UtcNow;
-
-                item.Cancellation.Cancel();
-
-
-
-                if (wasPendingDownload && item.DownloadToken != null)
-
-                {
-
-                    _ = App.FileDownloader.NotifyTransferFailedAsync(item.DownloadToken);
-
-                }
-
-
-
-                NotifyActiveState();
-
-                _ = Task.Delay(4000).ContinueWith(_ => NotifyActiveState());
-
             }
 
+            var dispatcher = Application.Current?.Dispatcher;
+            if (dispatcher != null)
+                dispatcher.Invoke(Populate);
+            else
+                Populate();
+
+            NotifyActiveState();
+            _ = ProcessItemsAsync(items);
+        }
+
+        public void Cancel(string itemId)
+        {
+            var item = Items.FirstOrDefault(i => i.Id == itemId);
+            if (item != null && item.IsActive)
+            {
+                var shouldNotifyDownloadFail = item.Direction == "Download" && item.DownloadToken != null;
+
+                item.Status = TransferStatus.Failed;
+                item.CompletedAtUtc = DateTime.UtcNow;
+                item.Cancellation.Cancel();
+
+                if (shouldNotifyDownloadFail && item.DownloadToken != null)
+                {
+                    _ = App.FileDownloader.NotifyTransferFailedAsync(item.DownloadToken);
+                }
+
+                TransferFailed?.Invoke(item);
+                NotifyActiveState();
+                _ = Task.Delay(4000).ContinueWith(_ => NotifyActiveState());
+            }
         }
 
 
@@ -655,7 +645,7 @@ namespace WindowsAgent
 
 
 
-                if (item.Cancellation.IsCancellationRequested) break;
+                if (item.Cancellation.IsCancellationRequested) return;
 
 
 
@@ -677,7 +667,7 @@ namespace WindowsAgent
 
                     {
 
-                        break;
+                        return;
 
                     }
 
@@ -698,6 +688,8 @@ namespace WindowsAgent
                 await App.FileDownloader.NotifyTransferFailedAsync(item.DownloadToken);
 
             }
+
+            TransferFailed?.Invoke(item);
 
             StatusChanged?.Invoke($"Failed: {item.FileName}");
 
@@ -735,7 +727,7 @@ namespace WindowsAgent
 
         {
 
-            if (!App.SyncEngine.IsConnected && App.PeerServer != null && App.PeerServer.ConnectedClientsCount > 0) return App.PeerServer.ServeUploadAsync(item, onProgress: (sent, total) => UpdateItemProgressThrottled(item, sent, total), ct: item.Cancellation.Token); return App.FileUploader.UploadSingleFileAsync(
+            if (!App.SyncEngine.IsAuthenticated && App.PeerServer != null && App.PeerServer.ConnectedClientsCount > 0) return App.PeerServer.ServeUploadAsync(item, onProgress: (sent, total) => UpdateItemProgressThrottled(item, sent, total), ct: item.Cancellation.Token); return App.FileUploader.UploadSingleFileAsync(
 
                 item.FilePath,
 

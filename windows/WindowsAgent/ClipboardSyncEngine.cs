@@ -17,6 +17,7 @@ namespace WindowsAgent
         private int _signalingPort = 7777;
 
         private readonly ClipboardDatabase _db;
+        private readonly StorageSettings _storageSettings;
         private readonly SessionCrypto _crypto = new();
         private ClientWebSocket? _webSocket;
         private CancellationTokenSource? _wsCancellation;
@@ -25,6 +26,8 @@ namespace WindowsAgent
         private long _lastReceiveTick;
         private long _lastPingSentTick;
         private int _unackedPings;
+        private int _approvalInFlight;
+        private long _connectionEpoch;
 
         private volatile string? _lastClipboardContent;
         private string? _pendingOutboundClipboard = null;
@@ -33,25 +36,33 @@ namespace WindowsAgent
         public event Action<string>? StatusChanged;
         public event Action<string>? ClipboardReceived;
         public event Action? FilesAvailableReceived;
+        public event Action<PeerApprovalRequest>? ApprovalRequested;
+        public event Action<PeerApprovalRequest>? ApprovalCancelled;
+        public event Action<JObject>? NotificationReceived;
+        public event Action<string>? NotificationDismissedReceived;
 
         public bool IsEncrypted => _crypto.IsEstablished;
+        public bool IsApproved { get; private set; }
+        public bool IsApprovalInFlight => Volatile.Read(ref _approvalInFlight) != 0;
+        public bool IsAuthenticated => IsConnected && IsEncrypted && IsApproved;
         public SessionCrypto Crypto => _crypto;
         public string? SessionToken { get; private set; }
         public string? LastConnectError { get; private set; }
         public bool WasRejectedByPeer { get; private set; }
         public bool IsHotspotMode { get; private set; } = true;
         public bool IsConnected => _webSocket?.State == WebSocketState.Open;
-        public string? ConnectedIp => _hotspotIp ?? App.StorageSettings?.LastConnectedIp;
+        public string? ConnectedIp => _hotspotIp ?? _storageSettings.LastConnectedIp;
 
         public string? ConnectedPeerDeviceId { get; private set; }
         public string? ConnectedPeerName { get; private set; }
         public string? ConnectedPeerPlatform { get; private set; }
 
-        public bool IsAnyPeerConnected => IsConnected || (App.PeerServer?.ConnectedClientsCount > 0);
+        public bool IsAnyPeerConnected => IsAuthenticated || (App.PeerServer?.ConnectedClientsCount > 0);
 
-        public ClipboardSyncEngine(ClipboardDatabase db)
+        public ClipboardSyncEngine(ClipboardDatabase db, StorageSettings? storageSettings = null)
         {
             _db = db;
+            _storageSettings = storageSettings ?? App.StorageSettings;
         }
 
         public void ResetRejectionState()
@@ -72,10 +83,17 @@ namespace WindowsAgent
             ConnectedPeerPlatform = platform;
         }
 
-        private void ForceCleanupDeadSocket()
+        private void ForceCleanupDeadSocket(long? expectedEpoch = null, ClientWebSocket? expectedWs = null)
         {
+            if (expectedEpoch.HasValue && Interlocked.Read(ref _connectionEpoch) != expectedEpoch.Value)
+                return;
+            if (expectedWs != null && !ReferenceEquals(_webSocket, expectedWs))
+                return;
+
             _heartbeatTimer?.Dispose();
             _heartbeatTimer = null;
+            IsApproved = false;
+            Interlocked.Exchange(ref _approvalInFlight, 0);
             SessionToken = null;
             ConnectedPeerDeviceId = null;
             ConnectedPeerName = null;
@@ -86,19 +104,48 @@ namespace WindowsAgent
             _webSocket = null;
         }
 
+        private async Task DisconnectPolicyViolationAsync(string reason, long expectedEpoch, ClientWebSocket expectedWs)
+        {
+            if (Interlocked.Read(ref _connectionEpoch) != expectedEpoch || !ReferenceEquals(_webSocket, expectedWs))
+                return;
+
+            _heartbeatTimer?.Dispose();
+            _heartbeatTimer = null;
+            IsApproved = false;
+            Interlocked.Exchange(ref _approvalInFlight, 0);
+            _wsCancellation?.Cancel();
+
+            if (expectedWs.State == WebSocketState.Open)
+            {
+                try
+                {
+                    await expectedWs.CloseAsync(
+                        WebSocketCloseStatus.PolicyViolation,
+                        reason,
+                        CancellationToken.None);
+                }
+                catch { }
+            }
+
+            ForceCleanupDeadSocket(expectedEpoch, expectedWs);
+        }
+
         public async Task ConnectAsync()
         {
             if (_webSocket?.State == WebSocketState.Open) return;
 
+            long myEpoch = Interlocked.Increment(ref _connectionEpoch);
             LastConnectError = null;
             try
             {
                 _heartbeatTimer?.Dispose();
                 _heartbeatTimer = null;
                 _wsCancellation?.Cancel();
-                _webSocket?.Dispose();
+                var oldWs = _webSocket;
+                _webSocket = null;
+                try { oldWs?.Dispose(); } catch { }
 
-                var targetIp = _hotspotIp ?? App.StorageSettings?.LastConnectedIp;
+                var targetIp = _hotspotIp ?? _storageSettings.LastConnectedIp;
                 if (string.IsNullOrEmpty(targetIp))
                 {
                     LastConnectError = "No peer IP configured";
@@ -107,8 +154,9 @@ namespace WindowsAgent
                 }
 
                 _wsCancellation = new CancellationTokenSource();
-                _webSocket = new ClientWebSocket();
-                _webSocket.Options.KeepAliveInterval = TimeSpan.FromSeconds(20);
+                var newWs = new ClientWebSocket();
+                newWs.Options.KeepAliveInterval = TimeSpan.FromSeconds(20);
+                _webSocket = newWs;
 
                 var uri = new Uri($"ws://{targetIp}:{_signalingPort}/sync");
                 StatusChanged?.Invoke("Connecting to peer agent...");
@@ -116,7 +164,7 @@ namespace WindowsAgent
                 using (var connectTimeoutCts = CancellationTokenSource.CreateLinkedTokenSource(_wsCancellation.Token))
                 {
                     connectTimeoutCts.CancelAfter(TimeSpan.FromSeconds(5));
-                    await _webSocket.ConnectAsync(uri, connectTimeoutCts.Token);
+                    await newWs.ConnectAsync(uri, connectTimeoutCts.Token);
                 }
 
                 Interlocked.Exchange(ref _lastReceiveTick, Environment.TickCount64);
@@ -126,7 +174,7 @@ namespace WindowsAgent
 
                 await InitiateKeyExchangeAsync();
 
-                _ = Task.Run(() => ReceiveLoopAsync(_wsCancellation.Token));
+                _ = Task.Run(() => ReceiveLoopAsync(newWs, myEpoch, _wsCancellation.Token));
 
                 _heartbeatTimer = new Timer(
                     _ => _ = SendHeartbeatAsync(),
@@ -137,13 +185,13 @@ namespace WindowsAgent
             catch (OperationCanceledException)
             {
                 LastConnectError = $"Connection to {_hotspotIp} timed out";
-                ForceCleanupDeadSocket();
+                ForceCleanupDeadSocket(myEpoch);
                 StatusChanged?.Invoke(LastConnectError);
             }
             catch (Exception ex)
             {
                 LastConnectError = ex.Message;
-                ForceCleanupDeadSocket();
+                ForceCleanupDeadSocket(myEpoch);
                 StatusChanged?.Invoke($"Connection failed: {ex.Message}");
                 Debug.WriteLine($"WebSocket connection failed: {ex}");
             }
@@ -169,6 +217,8 @@ namespace WindowsAgent
 
             _webSocket?.Dispose();
             _webSocket = null;
+            IsApproved = false;
+            Interlocked.Exchange(ref _approvalInFlight, 0);
             SessionToken = null;
             ConnectedPeerDeviceId = null;
             ConnectedPeerName = null;
@@ -211,15 +261,15 @@ namespace WindowsAgent
                 type = "clipboard",
                 clipboardId,
                 source = "windows",
-                senderDeviceId = App.StorageSettings.DeviceId,
-                senderName = App.StorageSettings.DisplayName,
+                senderDeviceId = _storageSettings.DeviceId,
+                senderName = _storageSettings.DisplayName,
                 content = text
             };
             var innerJson = JsonConvert.SerializeObject(innerPayload);
 
             bool sentAny = false;
 
-            if (_webSocket?.State == WebSocketState.Open && _crypto.IsEstablished)
+            if (IsAuthenticated)
             {
                 var encryptedPayload = _crypto.Encrypt(innerJson);
                 var envelopeJson = JsonConvert.SerializeObject(new
@@ -271,20 +321,20 @@ namespace WindowsAgent
             }
         }
 
-        private async Task ReceiveLoopAsync(CancellationToken ct)
+        private async Task ReceiveLoopAsync(ClientWebSocket ws, long epoch, CancellationToken ct)
         {
             var buffer = new byte[8192];
 
             try
             {
-                while (!ct.IsCancellationRequested && _webSocket?.State == WebSocketState.Open)
+                while (!ct.IsCancellationRequested && ws.State == WebSocketState.Open && ReferenceEquals(_webSocket, ws))
                 {
                     using var messageBuilder = new MemoryStream();
                     WebSocketReceiveResult result;
 
                     do
                     {
-                        result = await _webSocket.ReceiveAsync(
+                        result = await ws.ReceiveAsync(
                             new ArraySegment<byte>(buffer), ct);
 
                         Interlocked.Exchange(ref _lastReceiveTick, Environment.TickCount64);
@@ -304,6 +354,14 @@ namespace WindowsAgent
                             return;
                         }
 
+                        if (messageBuilder.Length + result.Count > 1_048_576)
+                        {
+                            WasRejectedByPeer = true;
+                            LastConnectError = "Frame exceeds 1 MB limit";
+                            await ws.CloseAsync(WebSocketCloseStatus.MessageTooBig, "Frame exceeds 1 MB limit", CancellationToken.None);
+                            return;
+                        }
+
                         messageBuilder.Write(buffer, 0, result.Count);
                     }
                     while (!result.EndOfMessage);
@@ -312,7 +370,7 @@ namespace WindowsAgent
                     {
                         var json = Encoding.UTF8.GetString(
                             messageBuilder.GetBuffer(), 0, (int)messageBuilder.Length);
-                        RouteIncomingMessage(json);
+                        RouteIncomingMessage(json, isDecrypted: false, ws, epoch);
                     }
                 }
             }
@@ -326,7 +384,7 @@ namespace WindowsAgent
             }
             finally
             {
-                ForceCleanupDeadSocket();
+                ForceCleanupDeadSocket(epoch, ws);
             }
         }
 
@@ -335,12 +393,19 @@ namespace WindowsAgent
             try
             {
                 _crypto.GenerateKeyPair();
+                var ephPub = _crypto.GetPublicKeyBase64();
+                var (idPub, idPriv) = _storageSettings.GetOrCreateIdentityKeyPair();
+                var transcript = SessionCrypto.BuildKeyExchangeTranscript(_storageSettings.DeviceId, "windows", idPub, ephPub);
+                var keySig = SessionCrypto.SignTranscript(idPriv, transcript);
+
                 var payload = new
                 {
                     type = "key_exchange",
-                    pubKey = _crypto.GetPublicKeyBase64(),
-                    deviceId = App.StorageSettings.DeviceId,
-                    deviceName = App.StorageSettings?.DisplayName ?? Environment.MachineName,
+                    pubKey = ephPub,
+                    identityPubKey = idPub,
+                    keySig,
+                    deviceId = _storageSettings.DeviceId,
+                    deviceName = _storageSettings.DisplayName,
                     platform = "windows"
                 };
                 var json = JsonConvert.SerializeObject(payload);
@@ -354,10 +419,13 @@ namespace WindowsAgent
             }
         }
 
-        private void RouteIncomingMessage(string json, bool isDecrypted = false)
+        private void RouteIncomingMessage(string json, bool isDecrypted, ClientWebSocket ws, long epoch)
         {
             try
             {
+                if (!ReferenceEquals(_webSocket, ws) || Interlocked.Read(ref _connectionEpoch) != epoch)
+                    return;
+
                 JObject? obj;
                 try { obj = JObject.Parse(json); }
                 catch { return; }
@@ -367,50 +435,125 @@ namespace WindowsAgent
                 switch (type)
                 {
                     case "key_exchange":
+                        if (isDecrypted || IsApproved || _crypto.IsEstablished)
+                            return;
+
                         var remotePubKey = obj["pubKey"]?.ToString();
                         var token = obj["sessionToken"]?.ToString();
-                        var netMode = obj["networkMode"]?.ToString();
-                        var rDevId = obj["deviceId"]?.ToString();
-                        var rDevName = obj["deviceName"]?.ToString();
-                        var rPlat = obj["platform"]?.ToString();
-                        if (!string.IsNullOrEmpty(rDevId)) ConnectedPeerDeviceId = rDevId;
-                        if (!string.IsNullOrEmpty(rDevName)) ConnectedPeerName = rDevName;
-                        if (!string.IsNullOrEmpty(rPlat)) ConnectedPeerPlatform = rPlat;
+                        var netMode = (obj["networkMode"]?.ToString() ?? "").Trim();
+                        var rDevId = (obj["deviceId"]?.ToString() ?? "").Trim();
+                        var rDevName = obj["deviceName"]?.ToString() ?? ConnectedPeerName ?? "Peer Device";
+                        var rPlat = obj["platform"]?.ToString() ?? "unknown";
+                        var identityPubKey = obj["identityPubKey"]?.ToString();
+                        var keySig = obj["keySig"]?.ToString();
 
-                        if (remotePubKey != null)
+                        if (string.IsNullOrWhiteSpace(token))
                         {
-                            _crypto.DeriveSharedSecret(remotePubKey);
-                            SessionToken = token;
-                            IsHotspotMode = netMode != "SHARED_WIFI_LAN" || (!string.IsNullOrEmpty(_hotspotIp) && PeerServer.IsHotspotIp(_hotspotIp));
-                            if (!string.IsNullOrEmpty(ConnectedPeerDeviceId) && !string.IsNullOrEmpty(ConnectedPeerName))
-                            {
-                                _db.AddTrustedDevice(ConnectedPeerDeviceId, ConnectedPeerName, ConnectedPeerPlatform ?? "unknown");
-                            }
-                            StatusChanged?.Invoke($"🔒 Encrypted session ({(IsHotspotMode ? "Hotspot" : "Shared Wi-Fi")})");
-
-                            if (!string.IsNullOrEmpty(_pendingOutboundClipboard))
-                            {
-                                var queuedText = _pendingOutboundClipboard;
-                                var queuedId = _pendingOutboundClipboardId;
-                                _ = Task.Run(() => SendClipboardTextAsync(queuedText, queuedId));
-                            }
-
-                            FilesAvailableReceived?.Invoke();
+                            WasRejectedByPeer = true;
+                            LastConnectError = "Missing session token in key exchange";
+                            _ = DisconnectPolicyViolationAsync("Missing session token", epoch, ws);
+                            return;
                         }
+
+                        if (!string.Equals(netMode, "HOTSPOT_DIRECT", StringComparison.OrdinalIgnoreCase) &&
+                            !string.Equals(netMode, "SHARED_WIFI_LAN", StringComparison.OrdinalIgnoreCase))
+                        {
+                            WasRejectedByPeer = true;
+                            LastConnectError = "Missing or invalid networkMode in key exchange";
+                            _ = DisconnectPolicyViolationAsync("Invalid networkMode", epoch, ws);
+                            return;
+                        }
+
+                        var pinned = string.IsNullOrEmpty(rDevId) ? null : _db.GetTrustedDevice(rDevId);
+                        var eval = PeerTrustEvaluator.EvaluateKeyExchange(
+                            rDevId, rPlat, remotePubKey, identityPubKey, keySig, netMode, pinned);
+
+                        if (eval.Status == PeerTrustStatus.Rejected)
+                        {
+                            WasRejectedByPeer = true;
+                            LastConnectError = eval.RejectReason;
+                            StatusChanged?.Invoke($"⛔ {eval.RejectReason}");
+                            _ = DisconnectPolicyViolationAsync(eval.RejectReason, epoch, ws);
+                            return;
+                        }
+
+                        if (eval.Status == PeerTrustStatus.Trusted)
+                        {
+                            CompleteOutboundHandshake(rDevId, rDevName, eval.NormalizedPlatform, identityPubKey!, remotePubKey!, token, netMode);
+                            return;
+                        }
+
+                        var handler = ApprovalRequested;
+                        if (handler == null)
+                        {
+                            WasRejectedByPeer = true;
+                            LastConnectError = "No UI available to approve pairing";
+                            _ = DisconnectPolicyViolationAsync("No UI to approve", epoch, ws);
+                            return;
+                        }
+
+                        if (Interlocked.CompareExchange(ref _approvalInFlight, 1, 0) != 0)
+                            return;
+
+                        _ = Task.Run(async () =>
+                        {
+                            var tcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                            var req = new PeerApprovalRequest(rDevId, rDevName, eval.NormalizedPlatform, eval.Fingerprint, tcs);
+                            bool approved = false;
+                            try
+                            {
+                                handler.Invoke(req);
+                                using var delayCts = new CancellationTokenSource(TimeSpan.FromSeconds(45));
+                                using var reg = delayCts.Token.Register(() => tcs.TrySetResult(false));
+                                approved = await tcs.Task;
+
+                                bool stillCurrent = ReferenceEquals(_webSocket, ws) &&
+                                                    Interlocked.Read(ref _connectionEpoch) == epoch &&
+                                                    ws.State == WebSocketState.Open;
+
+                                if (!stillCurrent)
+                                    return;
+
+                                if (!approved)
+                                {
+                                    WasRejectedByPeer = true;
+                                    LastConnectError = "Connection declined by user";
+                                    StatusChanged?.Invoke("Connection declined");
+                                    await DisconnectPolicyViolationAsync("Declined by user", epoch, ws);
+                                    return;
+                                }
+
+                                CompleteOutboundHandshake(rDevId, rDevName, eval.NormalizedPlatform, identityPubKey!, remotePubKey!, token, netMode);
+                            }
+                            catch (Exception ex)
+                            {
+                                Debug.WriteLine($"ClipboardSyncEngine outbound approval error: {ex.Message}");
+                                await DisconnectPolicyViolationAsync("Handshake error", epoch, ws);
+                            }
+                            finally
+                            {
+                                Interlocked.Exchange(ref _approvalInFlight, 0);
+                                if (!approved || !ReferenceEquals(_webSocket, ws) || ws.State != WebSocketState.Open)
+                                    ApprovalCancelled?.Invoke(req);
+                            }
+                        });
                         break;
 
                     case "encrypted":
+                        if (isDecrypted || !IsApproved || !_crypto.IsEstablished) return;
                         var encPayload = obj["payload"]?.ToString();
-                        if (encPayload != null && _crypto.IsEstablished)
+                        if (encPayload != null)
                         {
-                            var decrypted = _crypto.Decrypt(encPayload);
-                            RouteIncomingMessage(decrypted, isDecrypted: true);
+                            string decrypted;
+                            try { decrypted = _crypto.Decrypt(encPayload); }
+                            catch { return; }
+                            RouteIncomingMessage(decrypted, isDecrypted: true, ws, epoch);
                         }
                         break;
 
                     case "clipboard":
                     case null:
-                        if (!isDecrypted || !_crypto.IsEstablished) return;
+                        if (!isDecrypted || !IsApproved || !_crypto.IsEstablished) return;
                         if (obj["content"] != null || obj["clipboardId"] != null)
                         {
                             AcceptExternalClipboardPayload(obj);
@@ -418,8 +561,22 @@ namespace WindowsAgent
                         break;
 
                     case "files_available":
-                        if (!isDecrypted || !_crypto.IsEstablished) return;
+                        if (!isDecrypted || !IsApproved || !_crypto.IsEstablished) return;
                         FilesAvailableReceived?.Invoke();
+                        break;
+
+                    case "notification":
+                        if (!isDecrypted || !IsApproved || !_crypto.IsEstablished) return;
+                        if (!string.Equals(ConnectedPeerPlatform, "android", StringComparison.OrdinalIgnoreCase)) return;
+                        NotificationReceived?.Invoke(obj);
+                        break;
+
+                    case "notification_dismissed":
+                        if (!isDecrypted || !IsApproved || !_crypto.IsEstablished) return;
+                        if (!string.Equals(ConnectedPeerPlatform, "android", StringComparison.OrdinalIgnoreCase)) return;
+                        var dismissKey = obj["key"]?.ToString() ?? "";
+                        if (!string.IsNullOrEmpty(dismissKey))
+                            NotificationDismissedReceived?.Invoke(dismissKey);
                         break;
 
                     case "pong":
@@ -430,6 +587,36 @@ namespace WindowsAgent
             {
                 Debug.WriteLine($"Error routing incoming message: {ex}");
             }
+        }
+
+        private void CompleteOutboundHandshake(
+            string deviceId,
+            string deviceName,
+            string normalizedPlatform,
+            string identityPubKey,
+            string remotePubKey,
+            string sessionToken,
+            string? netMode)
+        {
+            ConnectedPeerDeviceId = deviceId;
+            ConnectedPeerName = deviceName;
+            ConnectedPeerPlatform = normalizedPlatform;
+            _crypto.DeriveSharedSecret(remotePubKey);
+            SessionToken = sessionToken;
+            IsHotspotMode = string.Equals(netMode, "HOTSPOT_DIRECT", StringComparison.OrdinalIgnoreCase);
+            IsApproved = true;
+
+            _db.AddTrustedDevice(deviceId, deviceName, normalizedPlatform, identityPubKey);
+            StatusChanged?.Invoke($"🔒 Encrypted session ({(IsHotspotMode ? "Hotspot" : "Shared Wi-Fi")})");
+
+            if (!string.IsNullOrEmpty(_pendingOutboundClipboard))
+            {
+                var queuedText = _pendingOutboundClipboard;
+                var queuedId = _pendingOutboundClipboardId;
+                _ = Task.Run(() => SendClipboardTextAsync(queuedText, queuedId));
+            }
+
+            FilesAvailableReceived?.Invoke();
         }
 
         public void AcceptExternalClipboardPayload(JObject obj)
@@ -444,7 +631,7 @@ namespace WindowsAgent
             // Prevent self-echo: drop if originated from this exact device ID (or legacy "windows" with no senderDeviceId)
             if (!string.IsNullOrEmpty(senderDeviceId))
             {
-                if (senderDeviceId == App.StorageSettings.DeviceId) return;
+                if (senderDeviceId == _storageSettings.DeviceId) return;
             }
             else if (source == "windows")
             {
@@ -467,7 +654,39 @@ namespace WindowsAgent
             });
         }
 
-        private void SetClipboardWithRetry(string text, int maxRetries = 3)
+        /// <summary>
+        /// Copies text onto the Windows clipboard with COM-lock retry while suppressing
+        /// outgoing DeviceSync clipboard echo only when the write succeeds.
+        /// </summary>
+        public bool CopyToClipboardSafely(string text)
+        {
+            if (string.IsNullOrEmpty(text)) return false;
+            var prev = _lastClipboardContent;
+            _lastClipboardContent = text;
+            bool ok = false;
+            try
+            {
+                if (Application.Current?.Dispatcher != null && !Application.Current.Dispatcher.CheckAccess())
+                {
+                    Application.Current.Dispatcher.Invoke(() => ok = SetClipboardWithRetry(text));
+                }
+                else if (Thread.CurrentThread.GetApartmentState() == ApartmentState.STA)
+                {
+                    ok = SetClipboardWithRetry(text);
+                }
+            }
+            catch
+            {
+                ok = false;
+            }
+            if (!ok)
+            {
+                _lastClipboardContent = prev;
+            }
+            return ok;
+        }
+
+        private bool SetClipboardWithRetry(string text, int maxRetries = 3)
         {
             for (int i = 0; i < maxRetries; i++)
             {
@@ -477,7 +696,7 @@ namespace WindowsAgent
                         Clipboard.Clear();
                     else
                         Clipboard.SetText(text);
-                    return;
+                    return true;
                 }
                 catch (Exception ex)
                 {
@@ -486,6 +705,7 @@ namespace WindowsAgent
                         Thread.Sleep(100);
                 }
             }
+            return false;
         }
 
         private async Task SendHeartbeatAsync()
