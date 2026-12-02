@@ -57,6 +57,7 @@ namespace WindowsAgent
             public Action<long, long>? OnProgress { get; init; }
             public TaskCompletionSource<bool> Completion { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
             public CancellationToken RegistrationCt { get; init; }
+            public CancellationToken WatchdogCt { get; init; }
         }
 
         private readonly ClipboardDatabase _db;
@@ -216,16 +217,23 @@ namespace WindowsAgent
                 Size = fi.Length
             };
 
+            using var timeoutScope = new TransferTimeoutScope(fi.Length, ct);
             var staged = new StagedServerTransfer
             {
                 Item = item,
                 Info = info,
-                OnProgress = onProgress,
-                RegistrationCt = ct
+                OnProgress = (sent, total) =>
+                {
+                    timeoutScope.Touch();
+                    onProgress?.Invoke(sent, total);
+                },
+                RegistrationCt = ct,
+                WatchdogCt = timeoutScope.Token
             };
             _stagedTransfers[info.Token] = staged;
 
             using var ctReg = ct.Register(() => staged.Completion.TrySetCanceled(ct));
+            using var stallReg = timeoutScope.Token.Register(() => staged.Completion.TrySetResult(false));
 
             try
             {
@@ -241,10 +249,8 @@ namespace WindowsAgent
 
                 await SendEncryptedToAllClientsAsync(notifyPayload);
 
-                // Wait for peer client to fetch GET /transfer/{token} + DELETE completion ack
-                using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-                timeoutCts.CancelAfter(TimeSpan.FromHours(4));
-                var completedTask = await Task.WhenAny(staged.Completion.Task, Task.Delay(Timeout.Infinite, timeoutCts.Token));
+                // Wait for peer client to stream GET /transfer/{token} + DELETE ack, bounded by 45s stall watchdog & size-scaled deadline
+                var completedTask = await Task.WhenAny(staged.Completion.Task, Task.Delay(Timeout.Infinite, timeoutScope.Token));
                 if (completedTask == staged.Completion.Task && await staged.Completion.Task)
                 {
                     var entry = new TransferEntry
@@ -262,6 +268,11 @@ namespace WindowsAgent
                     FileSent?.Invoke(entry);
                     StatusChanged?.Invoke($"Sent: {info.FileName} ✓");
                     return true;
+                }
+                if (!ct.IsCancellationRequested && (timeoutScope.TimedOutStall || timeoutScope.TimedOutOverall))
+                {
+                    string reason = timeoutScope.TimedOutStall ? "stalled (no progress for 45s)" : "timed out";
+                    StatusChanged?.Invoke($"Send {reason}: {info.FileName}");
                 }
                 return false;
             }
@@ -745,8 +756,11 @@ namespace WindowsAgent
                 headersSb.Append($"Content-Length: {staged.Info.Size}\r\n");
             headersSb.Append("Connection: close\r\n\r\n");
 
+            using var streamCts = CancellationTokenSource.CreateLinkedTokenSource(ct, staged.WatchdogCt);
+            var streamCt = streamCts.Token;
+
             var hdrBytes = Encoding.ASCII.GetBytes(headersSb.ToString());
-            await stream.WriteAsync(hdrBytes, ct);
+            await stream.WriteAsync(hdrBytes, streamCt);
 
             try
             {
@@ -757,20 +771,20 @@ namespace WindowsAgent
                         fs,
                         stream,
                         sent => staged.OnProgress?.Invoke(sent, staged.Info.Size),
-                        ct);
+                        streamCt);
                 }
                 else
                 {
                     var buffer = new byte[64 * 1024];
                     long totalSent = 0;
                     int r;
-                    while ((r = await fs.ReadAsync(buffer, ct)) > 0)
+                    while ((r = await fs.ReadAsync(buffer, streamCt)) > 0)
                     {
-                        await stream.WriteAsync(buffer.AsMemory(0, r), ct);
+                        await stream.WriteAsync(buffer.AsMemory(0, r), streamCt);
                         totalSent += r;
                         staged.OnProgress?.Invoke(totalSent, staged.Info.Size);
                     }
-                    await stream.FlushAsync(ct);
+                    await stream.FlushAsync(streamCt);
                 }
             }
             catch (Exception ex)
@@ -855,6 +869,9 @@ namespace WindowsAgent
                     ? new BoundedReadStream(bodyStream, contentLength)
                     : bodyStream;
 
+            using var receiveTimeout = new TransferTimeoutScope(fileSize, ct);
+            var transferCt = receiveTimeout.Token;
+
             try
             {
                 long totalWritten = 0;
@@ -870,6 +887,7 @@ namespace WindowsAgent
                             fs,
                             bytes =>
                             {
+                                receiveTimeout.Touch();
                                 var pct = fileSize > 0 ? (int)((bytes * 100L) / fileSize) : 0;
                                 if (pct != lastPct)
                                 {
@@ -877,16 +895,17 @@ namespace WindowsAgent
                                     StatusChanged?.Invoke($"Receiving {safeName}: {pct}%");
                                 }
                             },
-                            ct,
+                            transferCt,
                             maxPlainBytes: maxAllowed);
                     }
                     else
                     {
                         var buffer = new byte[64 * 1024];
                         int r;
-                        while ((r = await inputStream.ReadAsync(buffer, ct)) > 0)
+                        while ((r = await inputStream.ReadAsync(buffer, transferCt)) > 0)
                         {
-                            await fs.WriteAsync(buffer.AsMemory(0, r), ct);
+                            receiveTimeout.Touch();
+                            await fs.WriteAsync(buffer.AsMemory(0, r), transferCt);
                             totalWritten += r;
                             if (totalWritten > sessionMaxBytes)
                                 throw new IOException($"Upload exceeds {(session.IsHotspot ? "15 GB" : "5 GB")} limit");
@@ -907,10 +926,10 @@ namespace WindowsAgent
                 if (te.Contains("chunked", StringComparison.OrdinalIgnoreCase))
                 {
                     var tailBuf = new byte[64];
-                    while (await inputStream.ReadAsync(tailBuf, ct) > 0) { }
+                    while (await inputStream.ReadAsync(tailBuf, transferCt) > 0) { }
                 }
 
-                await FileDownloader.MoveFileWithRetryAsync(partPath, finalPath, ct);
+                await FileDownloader.MoveFileWithRetryAsync(partPath, finalPath, transferCt);
 
                 var entry = new TransferEntry
                 {
@@ -929,12 +948,47 @@ namespace WindowsAgent
 
                 await WriteJsonResponseAsync(responseStream, 200, "OK", JsonConvert.SerializeObject(new { status = "completed", transferId }));
             }
+            catch (OperationCanceledException) when (!ct.IsCancellationRequested && (receiveTimeout.TimedOutStall || receiveTimeout.TimedOutOverall))
+            {
+                if (File.Exists(partPath)) { try { File.Delete(partPath); } catch { } }
+                string reason = receiveTimeout.TimedOutStall ? "stalled (no progress for 45s)" : "timed out";
+                RecordFailedReceive(transferId, safeName, fileSize, mimeType);
+                StatusChanged?.Invoke($"Receive {reason}: {safeName}");
+                await WriteJsonResponseAsync(responseStream, 408, "Request Timeout", JsonConvert.SerializeObject(new { error = $"upload {reason}" }));
+            }
             catch (Exception ex)
             {
                 if (File.Exists(partPath)) { try { File.Delete(partPath); } catch { } }
+                RecordFailedReceive(transferId, safeName, fileSize, mimeType);
                 StatusChanged?.Invoke($"Receive failed: {safeName}");
                 Debug.WriteLine($"PeerServer POST /upload error: {ex.Message}");
-                await WriteJsonResponseAsync(responseStream, 500, "Internal Server Error", JsonConvert.SerializeObject(new { error = ex.Message }));
+                int statusCode = ex is CryptographicException or InvalidDataException ? 400 : 500;
+                string statusText = statusCode == 400 ? "Bad Request" : "Internal Server Error";
+                await WriteJsonResponseAsync(responseStream, statusCode, statusText, JsonConvert.SerializeObject(new { error = ex.Message }));
+            }
+        }
+
+        private void RecordFailedReceive(string transferId, string fileName, long fileSize, string mimeType)
+        {
+            var entry = new TransferEntry
+            {
+                TransferId = transferId,
+                FileName = fileName,
+                FileSize = fileSize,
+                MimeType = mimeType,
+                Direction = "received",
+                Status = "failed",
+                LocalPath = null,
+                Timestamp = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()
+            };
+            try
+            {
+                _db.InsertTransfer(entry);
+                FileReceived?.Invoke(entry);
+            }
+            catch (Exception dbEx)
+            {
+                Debug.WriteLine($"PeerServer failed to record failed transfer: {dbEx.Message}");
             }
         }
 

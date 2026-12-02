@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 
 using System.Diagnostics;
 
@@ -33,6 +33,22 @@ namespace WindowsAgent
         public static long GetMaxTransferBytes(bool isHotspot) =>
             isHotspot ? MaxHotspotTransferBytes : MaxWifiTransferBytes;
 
+        public static readonly TimeSpan TransferStallTimeout = TimeSpan.FromSeconds(45);
+        public static readonly TimeSpan MinTransferTimeout = TimeSpan.FromMinutes(3);
+        public static readonly TimeSpan MaxTransferTimeout = TimeSpan.FromMinutes(25);
+
+        /// <summary>
+        /// Computes a total transfer deadline scaled by file size (2 min base + 2.5 min/GB,
+        /// clamped to 3..25 minutes) paired with a 45s idle-stall watchdog.
+        /// </summary>
+        public static TimeSpan ComputeTransferTimeout(long fileSizeBytes)
+        {
+            if (fileSizeBytes <= 0) return MinTransferTimeout;
+            double gb = fileSizeBytes / (1024.0 * 1024.0 * 1024.0);
+            double minutes = 2.0 + (2.5 * gb);
+            return TimeSpan.FromMinutes(Math.Clamp(minutes, MinTransferTimeout.TotalMinutes, MaxTransferTimeout.TotalMinutes));
+        }
+
 
 
         private string? _hotspotIp = null;
@@ -41,7 +57,14 @@ namespace WindowsAgent
 
         private readonly ClipboardDatabase _db;
 
-        private static readonly HttpClient _httpClient = new HttpClient { Timeout = TimeSpan.FromHours(4) };
+        private static readonly HttpClient _httpClient = new HttpClient(new SocketsHttpHandler
+        {
+            ConnectTimeout = TimeSpan.FromSeconds(10),
+            PooledConnectionLifetime = TimeSpan.FromMinutes(2)
+        })
+        {
+            Timeout = Timeout.InfiniteTimeSpan
+        };
 
 
 
@@ -88,6 +111,8 @@ namespace WindowsAgent
             var fileSize = fileInfo.Length;
             var mimeType = GetMimeType(filePath);
             var resolvedTransferId = !string.IsNullOrEmpty(transferId) ? transferId : Guid.NewGuid().ToString();
+
+            using var timeoutScope = new TransferTimeoutScope(fileSize, ct);
 
             try
             {
@@ -136,11 +161,13 @@ namespace WindowsAgent
 
                     encryptStream ? App.SyncEngine.Crypto : null,
 
-                    ct,
+                    timeoutScope.Token,
 
                     (sent, total) =>
 
                     {
+
+                        timeoutScope.Touch();
 
                         onProgress?.Invoke(sent, total);
 
@@ -166,7 +193,7 @@ namespace WindowsAgent
 
 
 
-                using var response = await _httpClient.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct);
+                using var response = await _httpClient.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, timeoutScope.Token);
 
                 response.EnsureSuccessStatusCode();
 
@@ -206,6 +233,17 @@ namespace WindowsAgent
 
             }
 
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                StatusChanged?.Invoke($"Upload cancelled: {fileName}");
+                return false;
+            }
+            catch (OperationCanceledException)
+            {
+                string reason = timeoutScope.TimedOutStall ? "stalled (no progress for 45s)" : "timed out";
+                StatusChanged?.Invoke($"Upload {reason}: {fileName}");
+                return false;
+            }
             catch (Exception ex)
 
             {
@@ -418,6 +456,46 @@ namespace WindowsAgent
 
         }
 
+    }
+
+    /// <summary>
+    /// Enforces both a size-scaled overall deadline and a short idle-stall watchdog that resets on every chunk.
+    /// </summary>
+    internal sealed class TransferTimeoutScope : IDisposable
+    {
+        private readonly CancellationTokenSource _overallCts;
+        private readonly CancellationTokenSource _stallCts;
+        private readonly CancellationTokenSource _linkedCts;
+        private readonly TimeSpan _stallTimeout;
+        private int _disposed;
+
+        public CancellationToken Token => _linkedCts.Token;
+        public bool TimedOutOverall => _overallCts.IsCancellationRequested;
+        public bool TimedOutStall => _stallCts.IsCancellationRequested;
+
+        public TransferTimeoutScope(long fileSizeBytes, CancellationToken outerCt, TimeSpan? stallTimeout = null, TimeSpan? overallTimeout = null)
+        {
+            _stallTimeout = stallTimeout ?? FileUploader.TransferStallTimeout;
+            _overallCts = new CancellationTokenSource(overallTimeout ?? FileUploader.ComputeTransferTimeout(fileSizeBytes));
+            _stallCts = new CancellationTokenSource(_stallTimeout);
+            _linkedCts = CancellationTokenSource.CreateLinkedTokenSource(outerCt, _overallCts.Token, _stallCts.Token);
+        }
+
+        public void Touch()
+        {
+            if (Volatile.Read(ref _disposed) == 0)
+            {
+                try { _stallCts.CancelAfter(_stallTimeout); } catch (ObjectDisposedException) { }
+            }
+        }
+
+        public void Dispose()
+        {
+            if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
+            _linkedCts.Dispose();
+            _stallCts.Dispose();
+            _overallCts.Dispose();
+        }
     }
 
 }

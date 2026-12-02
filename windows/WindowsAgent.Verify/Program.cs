@@ -49,6 +49,7 @@ public static class Program
             await RunTestAsync("17. NotificationEngine PNG validation, silent toggle & ClearOnExit RAM+icon_cache wipe", () => TestNotificationEngineExitWipeAndPngValidationAsync(tempDir));
             await RunTestAsync("18. ShellIntegration.ResolveLaunchSpec dotnet+dll vs apphost unit test seam", TestShellIntegrationLaunchSpecAsync);
             await RunTestAsync("19. FileDownloader rejects X-Encryption-Mode NONE on shared Wi-Fi LAN", () => TestFileDownloaderRejectsUnencryptedLanAsync(tempDir));
+            await RunTestAsync("20. ComputeTransferTimeout bounds (3..25m, zero 4h waits) & TransferTimeoutScope stall watchdog", TestTransferTimeoutBudgetAndStallWatchdogAsync);
         }
         finally
         {
@@ -1176,6 +1177,44 @@ public static class Program
             await App.SyncEngine.DisconnectAsync();
             try { listener.Stop(); } catch { }
             server.Stop();
+        }
+    }
+
+    private static async Task TestTransferTimeoutBudgetAndStallWatchdogAsync()
+    {
+        Assert(FileUploader.TransferStallTimeout == TimeSpan.FromSeconds(45), "Expected 45s stall watchdog");
+        Assert(FileUploader.ComputeTransferTimeout(10L * 1024L * 1024L) == TimeSpan.FromMinutes(3), "Small transfer floor mismatch");
+        Assert(FileUploader.ComputeTransferTimeout(1L * 1024L * 1024L * 1024L) == TimeSpan.FromMinutes(4.5), "1 GB budget mismatch");
+        Assert(FileUploader.ComputeTransferTimeout(5L * 1024L * 1024L * 1024L) == TimeSpan.FromMinutes(14.5), "5 GB budget mismatch");
+        Assert(FileUploader.ComputeTransferTimeout(15L * 1024L * 1024L * 1024L) == TimeSpan.FromMinutes(25), "15 GB max ceiling mismatch");
+
+        using (var stallScope = new TransferTimeoutScope(
+                   1024L * 1024L,
+                   CancellationToken.None,
+                   stallTimeout: TimeSpan.FromMilliseconds(150),
+                   overallTimeout: TimeSpan.FromSeconds(5)))
+        {
+            for (int i = 0; i < 4; i++)
+            {
+                await Task.Delay(70);
+                stallScope.Touch();
+                Assert(!stallScope.Token.IsCancellationRequested, "Stall watchdog must reset on Touch()");
+            }
+
+            await Task.Delay(250);
+            Assert(stallScope.Token.IsCancellationRequested && stallScope.TimedOutStall && !stallScope.TimedOutOverall,
+                "Stall watchdog must cancel promptly after idle gap");
+        }
+
+        using (var overallScope = new TransferTimeoutScope(
+                   1024L * 1024L,
+                   CancellationToken.None,
+                   stallTimeout: TimeSpan.FromSeconds(5),
+                   overallTimeout: TimeSpan.FromMilliseconds(120)))
+        {
+            await Task.Delay(220);
+            Assert(overallScope.Token.IsCancellationRequested && overallScope.TimedOutOverall,
+                "Overall ceiling must cancel runaway transfer");
         }
     }
 

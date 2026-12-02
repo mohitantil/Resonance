@@ -527,11 +527,14 @@ class PeerClientManager(
 
         var conn: HttpURLConnection? = null
         var succeeded = false
+        val lastProgressAtMs = java.util.concurrent.atomic.AtomicLong(System.currentTimeMillis())
+        val timeoutReasonRef = java.util.concurrent.atomic.AtomicReference<String?>(null)
+        var watchdogJob: Job? = null
         try {
             onNotificationUpdate("Sending: ${info.fileName}...")
             conn = (URL("http://$ip:$PORT/upload").openConnection() as HttpURLConnection).apply {
-                connectTimeout = 10_000
-                readTimeout = 4 * 3600 * 1000
+                connectTimeout = FileTransferManager.TRANSFER_CONNECT_TIMEOUT_MS
+                readTimeout = FileTransferManager.TRANSFER_STALL_TIMEOUT_MS
                 requestMethod = "POST"
                 doOutput = true
                 setRequestProperty("Authorization", "Bearer $token")
@@ -546,6 +549,9 @@ class PeerClientManager(
                     setFixedLengthStreamingMode(info.size)
                 }
             }
+            watchdogJob = launchTransferWatchdog(info.size, lastProgressAtMs, timeoutReasonRef) {
+                try { conn.disconnect() } catch (_: Exception) { }
+            }
 
             var lastNotifiedPct = -1
             var lastNotifiedTimeMs = 0L
@@ -553,6 +559,7 @@ class PeerClientManager(
             FileTransferManager.openStream(context, info.token)?.use { inputStream ->
                 BufferedOutputStream(conn.outputStream, 64 * 1024).use { outStream ->
                     val onProgress: (Long) -> Unit = { sent ->
+                        lastProgressAtMs.set(System.currentTimeMillis())
                         FileTransferManager.updateProgress(info.token, info.fileName, sent, info.size, "in_progress")
                         if (info.size > 0L) {
                             val pct = ((sent * 100L) / info.size).toInt().coerceIn(0, 100)
@@ -581,12 +588,22 @@ class PeerClientManager(
             } ?: throw IllegalStateException("Cannot open input stream for ${info.fileName}")
 
             succeeded = conn.responseCode in 200..299
-            onNotificationUpdate(if (succeeded) "Sent: ${info.fileName} ✓" else "Send failed: ${info.fileName}")
+            if (succeeded) {
+                onNotificationUpdate("Sent: ${info.fileName} ✓")
+            } else {
+                val failMsg = "Send failed (HTTP ${conn.responseCode}): ${info.fileName}"
+                onNotificationUpdate(failMsg)
+                FileTransferManager.reportTransferFailure(failMsg)
+            }
         } catch (e: Exception) {
             Log.e(TAG, "Outbound upload error for ${info.fileName}", e)
-            onNotificationUpdate("Send failed: ${info.fileName}")
+            val reason = describeTransferFailure(e, timeoutReasonRef.get())
+            val failMsg = "Send failed ($reason): ${info.fileName}"
+            onNotificationUpdate(failMsg)
+            FileTransferManager.reportTransferFailure(failMsg)
             succeeded = false
         } finally {
+            watchdogJob?.cancel()
             conn?.disconnect()
             FileTransferManager.markTransferFinished(context, info.token, success = succeeded)
         }
@@ -660,13 +677,19 @@ class PeerClientManager(
         var succeeded = false
         var lastNotifiedPct = -1
         var lastNotifiedTimeMs = 0L
+        val lastProgressAtMs = java.util.concurrent.atomic.AtomicLong(System.currentTimeMillis())
+        val timeoutReasonRef = java.util.concurrent.atomic.AtomicReference<String?>(null)
+        var watchdogJob: Job? = null
 
         try {
             conn = (URL("http://$ip:$PORT/transfer/$transferToken").openConnection() as HttpURLConnection).apply {
-                connectTimeout = 10_000
-                readTimeout = 4 * 3600 * 1000
+                connectTimeout = FileTransferManager.TRANSFER_CONNECT_TIMEOUT_MS
+                readTimeout = FileTransferManager.TRANSFER_STALL_TIMEOUT_MS
                 requestMethod = "GET"
                 setRequestProperty("Authorization", "Bearer $authToken")
+            }
+            watchdogJob = launchTransferWatchdog(fileSize, lastProgressAtMs, timeoutReasonRef) {
+                try { conn.disconnect() } catch (_: Exception) { }
             }
             if (conn.responseCode != 200) throw IOException("HTTP ${conn.responseCode}")
 
@@ -676,6 +699,7 @@ class PeerClientManager(
             val totalRead = destination.outputStream.use { outStream ->
                 BufferedInputStream(conn.inputStream, 64 * 1024).use { netIn ->
                     val onProgress: (Long) -> Unit = { received ->
+                        lastProgressAtMs.set(System.currentTimeMillis())
                         FileTransferManager.updateProgress(transferToken, cleanName, received, fileSize, "in_progress")
                         if (fileSize > 0L) {
                             val pct = ((received * 100L) / fileSize).toInt().coerceIn(0, 100)
@@ -720,11 +744,47 @@ class PeerClientManager(
             StoragePreferences.deleteDestination(context, destination)
             FileTransferManager.updateProgress(transferToken, cleanName, 0L, fileSize, "failed")
             transferRepo.updateTransferStatus(transferToken, "failed", null)
-            onNotificationUpdate("Receive failed: $cleanName")
+            val reason = describeTransferFailure(e, timeoutReasonRef.get())
+            val failMsg = "Receive failed ($reason): $cleanName"
+            onNotificationUpdate(failMsg)
+            FileTransferManager.reportTransferFailure(failMsg)
         } finally {
+            watchdogJob?.cancel()
             conn?.disconnect()
             sendDeleteAck(ip, authToken, transferToken, if (succeeded) "completed" else "failed")
         }
+    }
+
+    private fun launchTransferWatchdog(
+        fileSize: Long,
+        lastProgressAtMs: java.util.concurrent.atomic.AtomicLong,
+        timeoutReasonRef: java.util.concurrent.atomic.AtomicReference<String?>,
+        onTimeout: () -> Unit
+    ): Job {
+        val deadlineMs = System.currentTimeMillis() + FileTransferManager.computeTransferTimeoutMs(fileSize)
+        return scope.launch(Dispatchers.IO) {
+            while (isActive) {
+                delay(5_000L)
+                val now = System.currentTimeMillis()
+                if (now > deadlineMs) {
+                    timeoutReasonRef.compareAndSet(null, "timed out")
+                    onTimeout()
+                    break
+                }
+                if (now - lastProgressAtMs.get() > FileTransferManager.TRANSFER_STALL_TIMEOUT_MS.toLong()) {
+                    timeoutReasonRef.compareAndSet(null, "stalled (no progress for 45s)")
+                    onTimeout()
+                    break
+                }
+            }
+        }
+    }
+
+    private fun describeTransferFailure(e: Exception, timeoutReason: String?): String = when {
+        timeoutReason != null -> timeoutReason
+        e is java.net.SocketTimeoutException -> "stalled (no response)"
+        e is SecurityException -> "security check failed"
+        else -> "network error"
     }
 
     private fun sendDeleteAck(ip: String, authToken: String, token: String, status: String) {

@@ -63,6 +63,16 @@ fun SyncScreen(viewModel: SyncViewModel) {
     val coroutineScope = rememberCoroutineScope()
     val lifecycleOwner = LocalLifecycleOwner.current
 
+    LaunchedEffect(Unit) {
+        FileTransferManager.failureEvents.collect { errorMsg ->
+            snackbarHostState.showSnackbar(
+                message = errorMsg,
+                actionLabel = "ERROR",
+                duration = SnackbarDuration.Short
+            )
+        }
+    }
+
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) {

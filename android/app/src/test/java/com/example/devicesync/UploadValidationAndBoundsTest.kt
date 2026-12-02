@@ -229,4 +229,16 @@ class UploadValidationAndBoundsTest {
         )
         assertFalse(isHotspotIp("10.10.10.1", p2pTunnel))
     }
+
+    @Test
+    fun `computeTransferTimeoutMs scales reasonably with 3 to 25 min bounds and 45s stall timeout`() {
+        assertEquals(10_000, FileTransferManager.TRANSFER_CONNECT_TIMEOUT_MS)
+        assertEquals(45_000, FileTransferManager.TRANSFER_STALL_TIMEOUT_MS)
+
+        val gb = 1024L * 1024L * 1024L
+        assertEquals(3L * 60_000L, FileTransferManager.computeTransferTimeoutMs(10L * 1024L * 1024L))
+        assertEquals((4.5 * 60_000L).toLong(), FileTransferManager.computeTransferTimeoutMs(gb))
+        assertEquals((14.5 * 60_000L).toLong(), FileTransferManager.computeTransferTimeoutMs(5L * gb))
+        assertEquals(25L * 60_000L, FileTransferManager.computeTransferTimeoutMs(15L * gb))
+    }
 }

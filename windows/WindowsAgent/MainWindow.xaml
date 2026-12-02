@@ -205,7 +205,7 @@
                                                    Foreground="#6C7086" Margin="0,2,0,0"/>
                                     </StackPanel>
                                     <TextBlock Grid.Column="2" Text="{Binding StatusDisplay}" FontSize="11"
-                                               Foreground="#A6E3A1" VerticalAlignment="Center" Margin="8,0"/>
+                                               Foreground="{Binding StatusColor}" VerticalAlignment="Center" Margin="8,0"/>
                                     <Button Grid.Column="3" Content="✕" FontSize="10" Padding="4,2"
                                             Background="Transparent" BorderThickness="0" Foreground="#6C7086"
                                             Cursor="Hand" VerticalAlignment="Center"
@@ -393,7 +393,7 @@
                                             </StackPanel>
                                         </StackPanel>
 
-                                        <TextBlock Grid.Column="2" Text="Open ↗" FontSize="10" Foreground="#CBA6F7" VerticalAlignment="Center" Margin="6,0,0,0"/>
+                                        <TextBlock Grid.Column="2" Text="{Binding ActionLabel}" FontSize="10" Foreground="#CBA6F7" VerticalAlignment="Center" Margin="6,0,0,0"/>
                                     </Grid>
                                 </Border>
                             </DataTemplate>

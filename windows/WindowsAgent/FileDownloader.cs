@@ -70,22 +70,14 @@ namespace WindowsAgent
 
 
 
-        private static readonly HttpClient _client = new HttpClient
-
-
-
+        private static readonly HttpClient _client = new HttpClient(new SocketsHttpHandler
         {
-
-
-
-            Timeout = TimeSpan.FromHours(4),
-
-
-
+            ConnectTimeout = TimeSpan.FromSeconds(10),
+            PooledConnectionLifetime = TimeSpan.FromMinutes(2)
+        })
+        {
+            Timeout = Timeout.InfiniteTimeSpan,
             MaxResponseContentBufferSize = 64 * 1024
-
-
-
         };
 
 
@@ -202,7 +194,8 @@ namespace WindowsAgent
 
 
 
-                using var response = await _client.SendAsync(request);
+                using var pollCts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+                using var response = await _client.SendAsync(request, pollCts.Token);
 
 
 
@@ -214,7 +207,7 @@ namespace WindowsAgent
 
 
 
-                var json = await response.Content.ReadAsStringAsync();
+                var json = await response.Content.ReadAsStringAsync(pollCts.Token);
 
 
 
@@ -339,6 +332,7 @@ namespace WindowsAgent
             bool isHotspot = App.SyncEngine.IsHotspotMode;
             long maxTransferBytes = FileUploader.GetMaxTransferBytes(isHotspot);
             if (info.Size < 0 || info.Size > maxTransferBytes) return false;
+            using var timeoutScope = new TransferTimeoutScope(info.Size, ct);
 
 
 
@@ -458,7 +452,7 @@ namespace WindowsAgent
 
 
 
-                using var response = await _client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct);
+                using var response = await _client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, timeoutScope.Token);
 
 
 
@@ -490,7 +484,7 @@ namespace WindowsAgent
 
 
 
-                await using (var networkStream = await response.Content.ReadAsStreamAsync(ct))
+                await using (var networkStream = await response.Content.ReadAsStreamAsync(timeoutScope.Token))
 
 
 
@@ -522,7 +516,11 @@ namespace WindowsAgent
 
 
 
-                            bytesRead => onProgress?.Invoke(bytesRead, info.Size), ct, info.Size > 0 ? Math.Min(info.Size, maxTransferBytes) : maxTransferBytes);
+                            bytesRead =>
+                            {
+                                timeoutScope.Touch();
+                                onProgress?.Invoke(bytesRead, info.Size);
+                            }, timeoutScope.Token, info.Size > 0 ? Math.Min(info.Size, maxTransferBytes) : maxTransferBytes);
 
 
 
@@ -548,7 +546,7 @@ namespace WindowsAgent
 
 
 
-                        while ((bytesRead = await networkStream.ReadAsync(buffer.AsMemory(0, buffer.Length), ct)) > 0)
+                        while ((bytesRead = await networkStream.ReadAsync(buffer.AsMemory(0, buffer.Length), timeoutScope.Token)) > 0)
 
 
 
@@ -556,7 +554,8 @@ namespace WindowsAgent
 
 
 
-                            await fileStream.WriteAsync(buffer.AsMemory(0, bytesRead), ct);
+                            timeoutScope.Touch();
+                            await fileStream.WriteAsync(buffer.AsMemory(0, bytesRead), timeoutScope.Token);
 
 
 
@@ -610,7 +609,7 @@ namespace WindowsAgent
 
 
 
-                await MoveFileWithRetryAsync(tempFilePath, finalFilePath, ct);
+                await MoveFileWithRetryAsync(tempFilePath, finalFilePath, timeoutScope.Token);
 
 
 
@@ -695,6 +694,25 @@ namespace WindowsAgent
 
 
 
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                if (tempFilePath != null && File.Exists(tempFilePath))
+                {
+                    try { File.Delete(tempFilePath); } catch { }
+                }
+                StatusChanged?.Invoke($"Download cancelled: {info.FileName}");
+                return false;
+            }
+            catch (OperationCanceledException)
+            {
+                if (tempFilePath != null && File.Exists(tempFilePath))
+                {
+                    try { File.Delete(tempFilePath); } catch { }
+                }
+                string reason = timeoutScope.TimedOutStall ? "stalled (no progress for 45s)" : "timed out";
+                StatusChanged?.Invoke($"Download {reason}: {info.FileName}");
+                return false;
+            }
             catch (Exception ex)
 
 
@@ -799,7 +817,8 @@ namespace WindowsAgent
 
 
 
-                _ = await _client.SendAsync(deleteReq);
+                using var ackCts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+                _ = await _client.SendAsync(deleteReq, ackCts.Token);
 
 
 

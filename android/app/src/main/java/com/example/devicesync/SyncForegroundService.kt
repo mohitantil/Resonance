@@ -1109,7 +1109,11 @@ class SyncForegroundService : Service() {
 
                                 if (info != null) {
 
-                                    updateNotification(if (succeeded) "Sent: ${info.fileName} ✓" else "Send failed: ${info.fileName}")
+                                    val msg = if (succeeded) "Sent: ${info.fileName} ✓" else "Send failed: ${info.fileName}"
+                                    updateNotification(msg)
+                                    if (!succeeded) {
+                                        FileTransferManager.reportTransferFailure(msg)
+                                    }
 
                                 }
 
@@ -1349,7 +1353,9 @@ class SyncForegroundService : Service() {
 
                                 transferRepo.updateTransferStatus(transferId, "failed", null)
 
-                                updateNotification("Receive failed: $fileName")
+                                val failMsg = "Receive failed: $fileName"
+                                updateNotification(failMsg)
+                                FileTransferManager.reportTransferFailure(failMsg)
 
                                 val status = when (e) {
 

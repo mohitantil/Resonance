@@ -90,6 +90,8 @@ namespace WindowsAgent
 
                 OnPropertyChanged(nameof(StatusDisplay));
 
+                OnPropertyChanged(nameof(StatusColor));
+
                 OnPropertyChanged(nameof(IsActive));
 
                 OnPropertyChanged(nameof(ProgressText));
@@ -176,6 +178,13 @@ namespace WindowsAgent
 
         };
 
+        public string StatusColor => Status switch
+        {
+            TransferStatus.Failed   => "#F38BA8",
+            TransferStatus.Retrying => "#F9E2AF",
+            _                       => "#A6E3A1"
+        };
+
         public string ProgressText => Status is TransferStatus.InProgress or TransferStatus.Pending
 
             ? $"{FormatBytes(TransferredBytes)} / {FormatBytes(TotalBytes)}"
@@ -259,6 +268,8 @@ namespace WindowsAgent
         public event Action<string>? StatusChanged;
 
         public event Action<bool>? ActiveStateChanged;
+
+        public event Action<TransferQueueItem>? TransferFailed;
 
 
 
@@ -574,7 +585,7 @@ namespace WindowsAgent
 
                 }
 
-
+                TransferFailed?.Invoke(item);
 
                 NotifyActiveState();
 
@@ -715,6 +726,8 @@ namespace WindowsAgent
                 await App.FileDownloader.NotifyTransferFailedAsync(item.DownloadToken);
 
             }
+
+            TransferFailed?.Invoke(item);
 
             StatusChanged?.Invoke($"Failed: {item.FileName}");
 

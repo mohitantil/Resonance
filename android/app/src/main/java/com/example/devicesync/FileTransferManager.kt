@@ -1,4 +1,4 @@
-﻿package com.example.devicesync
+package com.example.devicesync
 
 import android.content.ClipData
 import android.content.Context
@@ -10,8 +10,11 @@ import android.util.Log
 import com.example.devicesync.data.SyncDatabase
 import com.example.devicesync.data.TransferRepository
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.withContext
@@ -29,8 +32,24 @@ object FileTransferManager {
 
     fun maxTransferBytesForNetwork(isHotspotMode: Boolean): Long =
         if (isHotspotMode) MAX_HOTSPOT_TRANSFER_BYTES else MAX_WIFI_TRANSFER_BYTES
+
+    const val TRANSFER_CONNECT_TIMEOUT_MS: Int = 10_000 // 10s TCP connect timeout
+    const val TRANSFER_STALL_TIMEOUT_MS: Int = 45_000 // 45s idle socket/stall watchdog
+    const val MIN_TRANSFER_BUDGET_MS: Long = 3L * 60L * 1000L // 3 min floor
+    const val MAX_TRANSFER_BUDGET_MS: Long = 25L * 60L * 1000L // 25 min ceiling
     private const val MIN_PROGRESS_EMIT_DELTA_BYTES: Long = 1024L * 1024L // 1 MB
-    private const val STALE_TRANSFER_TIMEOUT_MS: Long = 30L * 60L * 1000L // 30 minutes
+    private const val STALE_TRANSFER_TIMEOUT_MS: Long = 15L * 60L * 1000L // 15 minutes idle cleanup
+
+    fun computeTransferTimeoutMs(fileSizeBytes: Long): Long {
+        if (fileSizeBytes <= 0L) return MIN_TRANSFER_BUDGET_MS
+        val gb = fileSizeBytes.toDouble() / (1024.0 * 1024.0 * 1024.0)
+        val minutes = 2.0 + (2.5 * gb)
+        val clampedMin = minutes.coerceIn(
+            MIN_TRANSFER_BUDGET_MS / 60_000.0,
+            MAX_TRANSFER_BUDGET_MS / 60_000.0
+        )
+        return (clampedMin * 60_000.0).toLong()
+    }
 
     data class TransferInfo(
         val token: String,
@@ -78,6 +97,14 @@ object FileTransferManager {
     private val activeTransfers = ConcurrentHashMap<String, TransferInfo>()
     private val _progressFlow = MutableStateFlow<Map<String, TransferProgress>>(emptyMap())
     val progressFlow: StateFlow<Map<String, TransferProgress>> = _progressFlow.asStateFlow()
+    private val _failureEvents = MutableSharedFlow<String>(extraBufferCapacity = 16)
+    val failureEvents: SharedFlow<String> = _failureEvents.asSharedFlow()
+
+    fun reportTransferFailure(message: String) {
+        if (message.isNotBlank()) {
+            _failureEvents.tryEmit(message)
+        }
+    }
 
     data class PreFlightFileMeta(
         val name: String,

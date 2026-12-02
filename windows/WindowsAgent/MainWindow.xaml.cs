@@ -58,6 +58,7 @@ public partial class MainWindow : Window
             Dispatcher.BeginInvoke(() =>
                 ActiveTransfersPanel.Visibility = hasActive ? Visibility.Visible : Visibility.Collapsed);
         App.TransferQueue.StatusChanged += OnStatusChanged;
+        App.TransferQueue.TransferFailed += OnTransferQueueFailed;
 
         DownloadPathText.Text = App.StorageSettings.DownloadFolder;
 
@@ -104,6 +105,7 @@ public partial class MainWindow : Window
 
     private void OnWindowClosed(object? sender, EventArgs e)
     {
+        App.TransferQueue.TransferFailed -= OnTransferQueueFailed;
         App.NotificationEngine.HistoryChanged -= OnNotificationHistoryChanged;
         App.PeerServer.ApprovalRequested -= OnPeerApprovalRequested;
         App.PeerServer.ApprovalCancelled -= OnPeerApprovalCancelled;
@@ -305,11 +307,36 @@ public partial class MainWindow : Window
         _ = Dispatcher.BeginInvoke(RefreshTransfers);
     }
 
+    private void OnTransferQueueFailed(TransferQueueItem item)
+    {
+        var dir = item.Direction == "Upload" ? "sent" : "received";
+        App.Database.InsertTransfer(new TransferEntry
+        {
+            TransferId = item.DownloadToken ?? item.Id,
+            FileName = item.FileName,
+            FileSize = item.TotalBytes,
+            MimeType = item.MimeType,
+            Direction = dir,
+            Status = "failed",
+            LocalPath = null,
+            Timestamp = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()
+        });
+        _ = Dispatcher.BeginInvoke(RefreshTransfers);
+        ShowSnackbar($"Transfer failed: {item.FileName}", isSuccess: false);
+    }
+
     private void OnStatusChanged(string status)
     {
         _ = Dispatcher.BeginInvoke(() =>
         {
             StatusText.Text = status;
+
+            if (status.StartsWith("Receive failed", StringComparison.OrdinalIgnoreCase) ||
+                status.StartsWith("Receive stalled", StringComparison.OrdinalIgnoreCase) ||
+                status.StartsWith("Receive timed out", StringComparison.OrdinalIgnoreCase))
+            {
+                ShowSnackbar(status, isSuccess: false);
+            }
 
             bool clientConnected = App.SyncEngine.IsAuthenticated;
             int serverClients = App.PeerServer?.ConnectedClientsCount ?? 0;
@@ -390,18 +417,22 @@ public partial class MainWindow : Window
         foreach (var item in items.Take(20))
         {
             var isSent = item.Direction == "sent";
+            var isFailed = item.Status == "failed";
             var icon = GetIcon(item.MimeType, item.FileName);
 
             _transferItems.Add(new TransferDisplayItem
             {
                 FileName = item.FileName,
                 FormattedSize = FormatBytes(item.FileSize),
-                DirectionDisplay = isSent ? "↑ Sent to Peer" : "↓ Received",
-                DirectionColor = isSent ? BrushBlue : BrushGreen,
+                DirectionDisplay = isFailed
+                    ? (isSent ? "✕ Send Failed" : "✕ Receive Failed")
+                    : (isSent ? "↑ Sent to Peer" : "↓ Received"),
+                DirectionColor = isFailed ? BrushRed : (isSent ? BrushBlue : BrushGreen),
+                ActionLabel = isFailed ? "" : "Open ↗",
                 TimeDisplay = DateTimeOffset.FromUnixTimeMilliseconds(item.Timestamp)
                     .LocalDateTime.ToString("HH:mm:ss"),
                 IconText = icon,
-                LocalPath = item.LocalPath
+                LocalPath = isFailed ? null : item.LocalPath
             });
         }
     }
@@ -817,5 +848,6 @@ public class TransferDisplayItem
     public Brush DirectionColor { get; set; } = Brushes.White;
     public string TimeDisplay { get; set; } = "";
     public string IconText { get; set; } = "📄";
+    public string ActionLabel { get; set; } = "Open ↗";
     public string? LocalPath { get; set; }
 }
