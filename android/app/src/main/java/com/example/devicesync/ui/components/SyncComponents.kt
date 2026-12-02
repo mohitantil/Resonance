@@ -682,6 +682,7 @@ fun NotificationMirroringSettingsSection(
             ) {
                 Text("Mirrored Apps", fontSize = 11.sp, color = SyncColors.Mauve, maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
+            /* Safely commented out for release UI; keep helper/wiring intact for future diagnostics:
             OutlinedButton(
                 onClick = onSendTestNotification,
                 modifier = Modifier.weight(1f),
@@ -689,6 +690,7 @@ fun NotificationMirroringSettingsSection(
             ) {
                 Text("Send Test Alert", fontSize = 11.sp, color = SyncColors.Green, maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
+            */
         }
     }
 }
