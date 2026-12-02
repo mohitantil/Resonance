@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 
 using System.Collections.Generic;
 
@@ -735,7 +735,7 @@ namespace WindowsAgent
 
         {
 
-            if (!App.SyncEngine.IsConnected && App.PeerServer != null && App.PeerServer.ConnectedClientsCount > 0) return App.PeerServer.ServeUploadAsync(item, onProgress: (sent, total) => UpdateItemProgressThrottled(item, sent, total), ct: item.Cancellation.Token); return App.FileUploader.UploadSingleFileAsync(
+            if (!App.SyncEngine.IsAuthenticated && App.PeerServer != null && App.PeerServer.ConnectedClientsCount > 0) return App.PeerServer.ServeUploadAsync(item, onProgress: (sent, total) => UpdateItemProgressThrottled(item, sent, total), ct: item.Cancellation.Token); return App.FileUploader.UploadSingleFileAsync(
 
                 item.FilePath,
 

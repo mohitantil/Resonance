@@ -20,7 +20,8 @@ public partial class App : Application
     // Shared services — initialized once, used across the app
     public static StorageSettings StorageSettings { get; } = new StorageSettings();
     public static ClipboardDatabase Database { get; } = new ClipboardDatabase();
-    public static ClipboardSyncEngine SyncEngine { get; } = new ClipboardSyncEngine(Database);
+    public static ClipboardSyncEngine SyncEngine { get; } = new ClipboardSyncEngine(Database, StorageSettings);
+    public static NotificationEngine NotificationEngine { get; } = new NotificationEngine(StorageSettings);
     public static FileDownloader FileDownloader { get; } = new FileDownloader(StorageSettings, Database);
     public static FileUploader FileUploader { get; } = new FileUploader(Database);
     public static PeerServer PeerServer { get; } = new PeerServer(Database, StorageSettings, SyncEngine);
@@ -47,6 +48,12 @@ public partial class App : Application
 
         base.OnStartup(e);
         DisableBackgroundPowerThrottling();
+        ShellIntegration.EnsureStartMenuAumidShortcut(StorageSettings.AppDataDirectory);
+
+        PeerServer.NotificationReceived += NotificationEngine.OnNotificationReceived;
+        PeerServer.NotificationDismissedReceived += NotificationEngine.OnNotificationDismissed;
+        SyncEngine.NotificationReceived += NotificationEngine.OnNotificationReceived;
+        SyncEngine.NotificationDismissedReceived += NotificationEngine.OnNotificationDismissed;
 
         // Wire immediate download on WebSocket file notification
         SyncEngine.FilesAvailableReceived += () =>
@@ -78,10 +85,16 @@ public partial class App : Application
 
     protected override void OnExit(ExitEventArgs e)
     {
+        PeerServer.NotificationReceived -= NotificationEngine.OnNotificationReceived;
+        PeerServer.NotificationDismissedReceived -= NotificationEngine.OnNotificationDismissed;
+        SyncEngine.NotificationReceived -= NotificationEngine.OnNotificationReceived;
+        SyncEngine.NotificationDismissedReceived -= NotificationEngine.OnNotificationDismissed;
+
         _ipcCancel.Cancel();
         Monitor.Stop();
         PeerServer.Stop();
         _ = SyncEngine.DisconnectAsync();
+        NotificationEngine.ClearOnExit();
         _instanceMutex?.ReleaseMutex();
         base.OnExit(e);
     }

@@ -103,8 +103,8 @@ namespace WindowsAgent
 
         public async Task ProbeAndConnectAsync()
         {
-            if (_probing || _discovering || _syncEngine.IsConnected || _manuallyDisconnected) return;
-            if (App.PeerServer != null && App.PeerServer.ConnectedClientsCount > 0) return;
+            if (_probing || _discovering || _syncEngine.IsConnected || _syncEngine.IsApprovalInFlight || _manuallyDisconnected) return;
+            if (App.PeerServer != null && (App.PeerServer.ConnectedClientsCount > 0 || App.PeerServer.HasPendingHandshakes)) return;
 
             if (_syncEngine.WasRejectedByPeer)
             {
@@ -299,7 +299,7 @@ namespace WindowsAgent
 
             // Wait briefly for trusted auto-key-exchange or immediate decline
             var deadline = DateTime.UtcNow.AddMilliseconds(900);
-            while (!_syncEngine.IsEncrypted && !_syncEngine.WasRejectedByPeer && _syncEngine.IsConnected && DateTime.UtcNow < deadline)
+            while (!_syncEngine.IsAuthenticated && !_syncEngine.WasRejectedByPeer && _syncEngine.IsConnected && DateTime.UtcNow < deadline)
                 await Task.Delay(30);
 
             if (_syncEngine.WasRejectedByPeer)
@@ -308,7 +308,7 @@ namespace WindowsAgent
             if (!_syncEngine.IsConnected)
                 return (false, _syncEngine.LastConnectError ?? $"Connection closed by {peer.Name}");
 
-            var msg = _syncEngine.IsEncrypted
+            var msg = _syncEngine.IsAuthenticated
                 ? $"Connected to {peer.Name} ✓"
                 : $"Connecting to {peer.Name} — approve pairing on peer if prompted";
             return (true, msg);
@@ -557,14 +557,14 @@ namespace WindowsAgent
                     if (!string.IsNullOrEmpty(deviceId) && deviceId == App.StorageSettings.DeviceId)
                         return null;
                     var name = obj["device"]?.ToString() ?? ip;
-                    var platform = obj["platform"]?.ToString() ?? "android";
+                    var platform = obj["platform"]?.ToString() ?? "unknown";
                     var netMode = obj["networkMode"]?.ToString() ?? "";
                     bool isHotspot = netMode == "HOTSPOT_DIRECT" || PeerServer.IsHotspotIp(ip);
                     return new DiscoveredPeer(ip, name, platform, deviceId, isHotspot);
                 }
                 catch
                 {
-                    return new DiscoveredPeer(ip, ip, "android", "", false);
+                    return new DiscoveredPeer(ip, ip, "unknown", "", false);
                 }
             }
             catch { return null; }

@@ -14,6 +14,9 @@ interface TrustedDeviceDao {
     fun getAllDevices(): Flow<List<TrustedDevice>>
 
     /** Check if a deviceId is already trusted (single-shot lookup on IO thread). */
+    @Query("SELECT * FROM trusted_devices WHERE deviceId = :deviceId LIMIT 1")
+    suspend fun getById(deviceId: String): TrustedDevice?
+
     @Query("SELECT COUNT(*) FROM trusted_devices WHERE deviceId = :deviceId")
     suspend fun countById(deviceId: String): Int
 

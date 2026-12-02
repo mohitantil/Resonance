@@ -1,0 +1,44 @@
+<Window x:Class="WindowsAgent.ToastBannerWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Width="350"
+        SizeToContent="Height"
+        WindowStyle="None"
+        AllowsTransparency="True"
+        Background="Transparent"
+        ShowInTaskbar="False"
+        ShowActivated="False"
+        Topmost="True"
+        ResizeMode="NoResize">
+    <Border Background="#1E1E2E" BorderBrush="#45475A" BorderThickness="1" CornerRadius="10"
+            Margin="8" Padding="12">
+        <Border.Effect>
+            <DropShadowEffect Color="#000000" BlurRadius="14" ShadowDepth="3" Opacity="0.5"/>
+        </Border.Effect>
+        <Grid>
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="Auto"/>
+                <ColumnDefinition Width="*"/>
+                <ColumnDefinition Width="Auto"/>
+            </Grid.ColumnDefinitions>
+
+            <Border Grid.Column="0" Width="36" Height="36" CornerRadius="8" Background="#313244"
+                    Margin="0,2,10,0" VerticalAlignment="Top">
+                <Image x:Name="AppIconImage" Width="28" Height="28" Stretch="Uniform"/>
+            </Border>
+
+            <StackPanel Grid.Column="1" VerticalAlignment="Center">
+                <TextBlock x:Name="AppHeaderText" FontSize="11" FontWeight="SemiBold" Foreground="#89B4FA"
+                           TextTrimming="CharacterEllipsis"/>
+                <TextBlock x:Name="TitleText" FontSize="13" FontWeight="Bold" Foreground="#CDD6F4"
+                           Margin="0,2,0,0" TextTrimming="CharacterEllipsis"/>
+                <TextBlock x:Name="BodyText" FontSize="12" Foreground="#A6ADC8"
+                           Margin="0,2,0,0" TextWrapping="Wrap" MaxHeight="60" TextTrimming="CharacterEllipsis"/>
+            </StackPanel>
+
+            <Button Grid.Column="2" Content="✕" Click="CloseButton_Click" VerticalAlignment="Top"
+                    Background="Transparent" Foreground="#6C7086" BorderThickness="0"
+                    FontSize="12" Padding="4,0" Cursor="Hand"/>
+        </Grid>
+    </Border>
+</Window>

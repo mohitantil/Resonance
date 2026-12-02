@@ -584,3 +584,108 @@ fun StatusMessage(
         )
     }
 }
+
+@Composable
+fun NotificationMirroringSettingsSection(
+    ownFingerprint: String,
+    permissionGranted: Boolean,
+    listenerBound: Boolean,
+    mirroringEnabled: Boolean,
+    mirrorAllApps: Boolean,
+    onToggleMirroring: (Boolean) -> Unit,
+    onToggleMirrorAll: (Boolean) -> Unit,
+    onOpenPermissionSettings: () -> Unit,
+    onOpenAppInfo: () -> Unit,
+    onOpenAppsPicker: () -> Unit,
+    onSendTestNotification: () -> Unit
+) {
+    val (statusLabel, statusColor) = when {
+        permissionGranted && listenerBound -> "Active ✓" to SyncColors.Green
+        permissionGranted -> "Enabled (reconnecting listener)" to SyncColors.Yellow
+        else -> "Permission Disabled" to SyncColors.Red
+    }
+
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        HorizontalDivider(color = SyncColors.Surface1)
+        Text("Device Identity Fingerprint", color = SyncColors.Subtext, fontSize = 12.sp)
+        Text(
+            text = ownFingerprint,
+            color = SyncColors.Yellow,
+            fontWeight = FontWeight.SemiBold,
+            fontSize = 13.sp
+        )
+
+        HorizontalDivider(color = SyncColors.Surface1)
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text("Notification Mirroring", color = SyncColors.Text, fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
+                Text(statusLabel, color = statusColor, fontSize = 11.sp)
+            }
+            Switch(
+                checked = mirroringEnabled,
+                onCheckedChange = onToggleMirroring
+            )
+        }
+
+        if (!permissionGranted) {
+            Text(
+                text = "On Android 13+, first open Notification Access, then return via App Info (3-dot menu -> Allow restricted settings).",
+                color = SyncColors.Subtext,
+                fontSize = 11.sp
+            )
+        }
+
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+            OutlinedButton(
+                onClick = onOpenPermissionSettings,
+                modifier = Modifier.weight(1f),
+                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp)
+            ) {
+                Text("Notification Access", fontSize = 11.sp, color = SyncColors.Blue, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
+            OutlinedButton(
+                onClick = onOpenAppInfo,
+                modifier = Modifier.weight(1f),
+                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp)
+            ) {
+                Text("App Info", fontSize = 11.sp, color = SyncColors.Peach, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
+        }
+
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text("Mirror All Apps", color = SyncColors.Text, fontSize = 13.sp)
+                Text("Off = Messages, Email & Calls only", color = SyncColors.Subtext, fontSize = 11.sp)
+            }
+            Switch(
+                checked = mirrorAllApps,
+                onCheckedChange = onToggleMirrorAll
+            )
+        }
+
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+            OutlinedButton(
+                onClick = onOpenAppsPicker,
+                modifier = Modifier.weight(1f),
+                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp)
+            ) {
+                Text("Mirrored Apps", fontSize = 11.sp, color = SyncColors.Mauve, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
+            OutlinedButton(
+                onClick = onSendTestNotification,
+                modifier = Modifier.weight(1f),
+                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp)
+            ) {
+                Text("Send Test Alert", fontSize = 11.sp, color = SyncColors.Green, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
+        }
+    }
+}

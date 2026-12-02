@@ -18,7 +18,12 @@ using System.Threading.Tasks;
 
 namespace WindowsAgent
 {
-    public record PeerApprovalRequest(string DeviceId, string DeviceName, string Platform, TaskCompletionSource<bool> Decision);
+    public record PeerApprovalRequest(
+        string DeviceId,
+        string DeviceName,
+        string Platform,
+        string Fingerprint,
+        TaskCompletionSource<bool> Decision);
 
     /// <summary>
     /// Embedded user-mode HTTP/1.1 + WebSocket server running on port 7777.
@@ -39,7 +44,8 @@ namespace WindowsAgent
             public string DeviceId { get; set; } = "";
             public string DeviceName { get; set; } = "Peer Device";
             public string Platform { get; set; } = "unknown";
-            public bool IsApproved { get; set; }
+            public volatile bool IsApproved;
+            public volatile bool IsHandshakePending;
             public long LastReceiveTick;
             public int UnackedWatchdogs;
         }
@@ -68,7 +74,12 @@ namespace WindowsAgent
         public event Action<TransferEntry>? FileReceived;
         public event Action<TransferEntry>? FileSent;
         public event Action<PeerApprovalRequest>? ApprovalRequested;
+        public event Action<PeerApprovalRequest>? ApprovalCancelled;
+        public event Action<JObject>? NotificationReceived;
+        public event Action<string>? NotificationDismissedReceived;
         public event Action? ClientsChanged;
+
+        public bool HasPendingHandshakes => _sessions.Values.Any(s => s.IsHandshakePending);
 
         public int ConnectedClientsCount =>
             _sessions.Values.Count(s => s.IsApproved && s.Crypto.IsEstablished && s.WebSocket.State == WebSocketState.Open);
@@ -447,6 +458,11 @@ namespace WindowsAgent
                             try { await ws.CloseOutputAsync(result.CloseStatus ?? WebSocketCloseStatus.NormalClosure, result.CloseStatusDescription ?? "", CancellationToken.None); } catch { }
                             return;
                         }
+                        if (msgMs.Length + result.Count > 1_048_576)
+                        {
+                            await CloseSessionQuietlyAsync(session, WebSocketCloseStatus.MessageTooBig, "Frame exceeds 1 MB limit");
+                            return;
+                        }
                         msgMs.Write(buf, 0, result.Count);
                     } while (!result.EndOfMessage);
 
@@ -490,89 +506,95 @@ namespace WindowsAgent
             switch (type)
             {
                 case "key_exchange":
-                    var remotePubKey = obj["pubKey"]?.ToString();
-                    var deviceId = obj["deviceId"]?.ToString() ?? "";
-                    var deviceName = obj["deviceName"]?.ToString() ?? "Peer Device";
-                    var platform = obj["platform"]?.ToString() ?? "unknown";
-                    if (string.IsNullOrWhiteSpace(remotePubKey) || string.IsNullOrWhiteSpace(deviceId))
+                    if (isDecrypted || session.IsApproved || session.IsHandshakePending)
                         return;
 
-                    // Split-brain guard: if outbound ClientWebSocket already connected to this exact peer
-                    if (_syncEngine.IsConnected && _syncEngine.ConnectedPeerDeviceId == deviceId)
+                    var remotePubKey = obj["pubKey"]?.ToString();
+                    var deviceId = (obj["deviceId"]?.ToString() ?? "").Trim();
+                    var deviceName = obj["deviceName"]?.ToString() ?? "Peer Device";
+                    var platform = obj["platform"]?.ToString() ?? "unknown";
+                    var identityPubKey = obj["identityPubKey"]?.ToString();
+                    var keySig = obj["keySig"]?.ToString();
+
+                    var pinned = string.IsNullOrWhiteSpace(deviceId) ? null : _db.GetTrustedDevice(deviceId);
+                    var eval = PeerTrustEvaluator.EvaluateKeyExchange(
+                        deviceId, platform, remotePubKey, identityPubKey, keySig, networkMode: null, pinned);
+
+                    if (eval.Status == PeerTrustStatus.Rejected)
                     {
-                        if (string.CompareOrdinal(_storageSettings.DeviceId, deviceId) < 0)
+                        await CloseSessionQuietlyAsync(session, WebSocketCloseStatus.PolicyViolation, eval.RejectReason);
+                        return;
+                    }
+
+                    if (eval.Status == PeerTrustStatus.Trusted)
+                    {
+                        if (ShouldDropForSplitBrain(session, deviceId))
                         {
-                            // Our outbound client role takes precedence — close inbound cleanly
                             await CloseSessionQuietlyAsync(session, WebSocketCloseStatus.NormalClosure, "Deterministic client tie-breaker");
                             return;
                         }
-                        else
-                        {
-                            // Remote peer is deterministic Client — drop our outbound client
-                            _ = _syncEngine.DisconnectAsync();
-                        }
+                        _db.AddTrustedDevice(deviceId, deviceName, eval.NormalizedPlatform, identityPubKey!);
+                        await CompleteInboundKeyExchangeAsync(session, deviceId, deviceName, eval.NormalizedPlatform, remotePubKey!);
+                        return;
                     }
 
-                    bool trusted = _db.IsTrustedDevice(deviceId);
-                    if (!trusted)
+                    var handler = ApprovalRequested;
+                    if (handler == null)
                     {
-                        var handler = ApprovalRequested;
-                        if (handler == null)
-                        {
-                            await CloseSessionQuietlyAsync(session, WebSocketCloseStatus.PolicyViolation, "No UI to approve");
-                            return;
-                        }
+                        await CloseSessionQuietlyAsync(session, WebSocketCloseStatus.PolicyViolation, "No UI to approve");
+                        return;
+                    }
 
+                    session.IsHandshakePending = true;
+                    _ = Task.Run(async () =>
+                    {
                         var tcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
-                        handler.Invoke(new PeerApprovalRequest(deviceId, deviceName, platform, tcs));
-                        bool approved;
+                        var req = new PeerApprovalRequest(deviceId, deviceName, eval.NormalizedPlatform, eval.Fingerprint, tcs);
+                        bool approved = false;
                         try
                         {
+                            handler.Invoke(req);
                             using var delayCts = new CancellationTokenSource(TimeSpan.FromSeconds(45));
                             using var reg = delayCts.Token.Register(() => tcs.TrySetResult(false));
                             approved = await tcs.Task;
-                        }
-                        catch { approved = false; }
 
-                        if (!approved)
+                            if (!approved || session.WebSocket.State != WebSocketState.Open)
+                            {
+                                await CloseSessionQuietlyAsync(session, WebSocketCloseStatus.PolicyViolation, "Declined by user");
+                                return;
+                            }
+
+                            if (ShouldDropForSplitBrain(session, deviceId))
+                            {
+                                await CloseSessionQuietlyAsync(session, WebSocketCloseStatus.NormalClosure, "Deterministic client tie-breaker");
+                                return;
+                            }
+
+                            _db.AddTrustedDevice(deviceId, deviceName, eval.NormalizedPlatform, identityPubKey!);
+                            await CompleteInboundKeyExchangeAsync(session, deviceId, deviceName, eval.NormalizedPlatform, remotePubKey!);
+                        }
+                        catch (Exception ex)
                         {
-                            await CloseSessionQuietlyAsync(session, WebSocketCloseStatus.PolicyViolation, "Declined by user");
-                            return;
+                            Debug.WriteLine($"PeerServer: Approval workflow error: {ex.Message}");
+                            await CloseSessionQuietlyAsync(session, WebSocketCloseStatus.PolicyViolation, "Handshake error");
                         }
-
-                        _db.AddTrustedDevice(deviceId, deviceName, platform);
-                    }
-
-                    session.DeviceId = deviceId;
-                    session.DeviceName = deviceName;
-                    session.Platform = platform;
-                    session.Crypto.DeriveSharedSecret(remotePubKey);
-                    session.IsApproved = true;
-
-                    var reply = JsonConvert.SerializeObject(new
-                    {
-                        type = "key_exchange",
-                        pubKey = session.Crypto.GetPublicKeyBase64(),
-                        sessionToken = session.SessionToken,
-                        networkMode = session.IsHotspot ? "HOTSPOT_DIRECT" : "SHARED_WIFI_LAN",
-                        deviceId = _storageSettings.DeviceId,
-                        deviceName = _storageSettings.DisplayName,
-                        platform = "windows"
+                        finally
+                        {
+                            session.IsHandshakePending = false;
+                            if (!approved || session.WebSocket.State != WebSocketState.Open)
+                                ApprovalCancelled?.Invoke(req);
+                        }
                     });
-                    await SendWebSocketTextAsync(session, reply);
-
-                    _storageSettings.LastConnectedIp = session.RemoteIp;
-                    ClientsChanged?.Invoke();
-                    StatusChanged?.Invoke($"Connected ✓ ({deviceName})");
-                    await _syncEngine.FlushPendingClipboardAsync();
                     break;
 
                 case "encrypted":
-                    if (!session.IsApproved || !session.Crypto.IsEstablished) return;
+                    if (isDecrypted || !session.IsApproved || !session.Crypto.IsEstablished) return;
                     var enc = obj["payload"]?.ToString();
                     if (enc != null)
                     {
-                        var decrypted = session.Crypto.Decrypt(enc);
+                        string decrypted;
+                        try { decrypted = session.Crypto.Decrypt(enc); }
+                        catch { return; }
                         await RouteServerMessageAsync(session, decrypted, isDecrypted: true);
                     }
                     break;
@@ -584,11 +606,87 @@ namespace WindowsAgent
                         _syncEngine.AcceptExternalClipboardPayload(obj);
                     break;
 
+                case "notification":
+                    if (!isDecrypted || !session.IsApproved || !session.Crypto.IsEstablished) return;
+                    if (!string.Equals(session.Platform, "android", StringComparison.OrdinalIgnoreCase)) return;
+                    NotificationReceived?.Invoke(obj);
+                    break;
+
+                case "notification_dismissed":
+                    if (!isDecrypted || !session.IsApproved || !session.Crypto.IsEstablished) return;
+                    if (!string.Equals(session.Platform, "android", StringComparison.OrdinalIgnoreCase)) return;
+                    var dismissKey = obj["key"]?.ToString() ?? "";
+                    if (!string.IsNullOrEmpty(dismissKey))
+                        NotificationDismissedReceived?.Invoke(dismissKey);
+                    break;
+
                 case "ping":
                     var pong = JsonConvert.SerializeObject(new { type = "pong" });
                     await SendWebSocketTextAsync(session, pong);
                     break;
             }
+        }
+
+        private bool ShouldDropForSplitBrain(InboundPeerSession session, string deviceId)
+        {
+            if (_syncEngine.IsConnected && _syncEngine.ConnectedPeerDeviceId == deviceId)
+            {
+                if (string.CompareOrdinal(_storageSettings.DeviceId, deviceId) < 0)
+                    return true;
+                _ = _syncEngine.DisconnectAsync();
+            }
+            return false;
+        }
+
+        private async Task CompleteInboundKeyExchangeAsync(
+            InboundPeerSession session,
+            string deviceId,
+            string deviceName,
+            string normalizedPlatform,
+            string remotePubKey)
+        {
+            session.DeviceId = deviceId;
+            session.DeviceName = deviceName;
+            session.Platform = normalizedPlatform;
+            session.Crypto.GenerateKeyPair();
+            session.Crypto.DeriveSharedSecret(remotePubKey);
+
+            var ephPub = session.Crypto.GetPublicKeyBase64();
+            var netMode = session.IsHotspot ? "HOTSPOT_DIRECT" : "SHARED_WIFI_LAN";
+            var (idPub, idPriv) = _storageSettings.GetOrCreateIdentityKeyPair();
+            var transcript = SessionCrypto.BuildKeyExchangeTranscript(_storageSettings.DeviceId, "windows", idPub, ephPub, netMode);
+            var keySig = SessionCrypto.SignTranscript(idPriv, transcript);
+
+            var reply = JsonConvert.SerializeObject(new
+            {
+                type = "key_exchange",
+                pubKey = ephPub,
+                identityPubKey = idPub,
+                keySig,
+                sessionToken = session.SessionToken,
+                networkMode = netMode,
+                deviceId = _storageSettings.DeviceId,
+                deviceName = _storageSettings.DisplayName,
+                platform = "windows"
+            });
+
+            var replyBytes = Encoding.UTF8.GetBytes(reply);
+            await session.SendLock.WaitAsync();
+            try
+            {
+                if (session.WebSocket.State != WebSocketState.Open) return;
+                session.IsApproved = true;
+                await session.WebSocket.SendAsync(new ArraySegment<byte>(replyBytes), WebSocketMessageType.Text, true, CancellationToken.None);
+            }
+            finally
+            {
+                session.SendLock.Release();
+            }
+
+            _storageSettings.LastConnectedIp = session.RemoteIp;
+            ClientsChanged?.Invoke();
+            StatusChanged?.Invoke($"Connected ✓ ({deviceName})");
+            await _syncEngine.FlushPendingClipboardAsync();
         }
 
         private async Task HandleGetTransfersAsync(Stream stream, HttpRequestHeader header)

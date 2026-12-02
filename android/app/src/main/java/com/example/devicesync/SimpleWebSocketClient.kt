@@ -111,6 +111,9 @@ class SimpleWebSocketClient(
                             fragOpcode = 0x1
                         }
                         if (fragOpcode == 0x1) {
+                            if (fragBuffer.size() + payload.size > 1_048_576) {
+                                throw IllegalStateException("WebSocket fragmented text message exceeds 1 MB limit")
+                            }
                             fragBuffer.write(payload)
                             if (fin) {
                                 val message = String(fragBuffer.toByteArray(), Charsets.UTF_8)

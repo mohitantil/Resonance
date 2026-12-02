@@ -321,4 +321,124 @@ object StoragePreferences {
             Log.w(TAG, "Failed to clean up partial destination ${destination.uri}", e)
         }
     }
+
+    // ─── Identity Keys & Notification Mirroring Preferences ──────────────────
+
+    private const val KEY_IDENTITY_PUB = "identity_ecdsa_pub_spki_b64"
+    private const val KEY_IDENTITY_PRIV = "identity_ecdsa_priv_pkcs8_b64"
+    private const val KEY_MIRRORING_ENABLED = "notif_mirroring_enabled"
+    private const val KEY_MIRROR_ALL_APPS = "notif_mirror_all_apps"
+    private const val KEY_ALLOWED_MIRROR_PKGS = "notif_allowed_packages"
+    private const val KEY_BLOCKED_MIRROR_PKGS = "notif_blocked_packages"
+    private const val KEY_RECENT_MIRROR_PKGS = "notif_recent_packages"
+
+    private val identityLock = Any()
+    private val recentPackagesLock = Any()
+
+    fun getOrCreateIdentityKeyPair(context: Context): Pair<String, String> = synchronized(identityLock) {
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val existingPub = prefs.getString(KEY_IDENTITY_PUB, null)
+        val existingPriv = prefs.getString(KEY_IDENTITY_PRIV, null)
+        if (!existingPub.isNullOrBlank() && !existingPriv.isNullOrBlank()) {
+            return existingPub to existingPriv
+        }
+        val (pub, priv) = com.example.devicesync.crypto.SessionCrypto.generateIdentityKeyPair()
+        prefs.edit()
+            .putString(KEY_IDENTITY_PUB, pub)
+            .putString(KEY_IDENTITY_PRIV, priv)
+            .apply()
+        return pub to priv
+    }
+
+    fun getOwnIdentityFingerprint(context: Context): String {
+        val (pub, _) = getOrCreateIdentityKeyPair(context)
+        return com.example.devicesync.crypto.SessionCrypto.computeIdentityFingerprint(pub)
+    }
+
+    fun isNotificationMirroringEnabled(context: Context): Boolean {
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        return prefs.getBoolean(KEY_MIRRORING_ENABLED, true)
+    }
+
+    fun setNotificationMirroringEnabled(context: Context, enabled: Boolean) {
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean(KEY_MIRRORING_ENABLED, enabled)
+            .apply()
+    }
+
+    fun isMirrorAllApps(context: Context): Boolean {
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        return prefs.getBoolean(KEY_MIRROR_ALL_APPS, false)
+    }
+
+    fun setMirrorAllApps(context: Context, mirrorAll: Boolean) {
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean(KEY_MIRROR_ALL_APPS, mirrorAll)
+            .apply()
+    }
+
+    fun getAllowedMirrorPackages(context: Context): Set<String> {
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        return prefs.getStringSet(KEY_ALLOWED_MIRROR_PKGS, emptySet())?.toSet() ?: emptySet()
+    }
+
+    fun setAllowedMirrorPackages(context: Context, packages: Set<String>) {
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putStringSet(KEY_ALLOWED_MIRROR_PKGS, HashSet(packages))
+            .apply()
+    }
+
+    fun getBlockedMirrorPackages(context: Context): Set<String> {
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        return prefs.getStringSet(KEY_BLOCKED_MIRROR_PKGS, emptySet())?.toSet() ?: emptySet()
+    }
+
+    fun setBlockedMirrorPackages(context: Context, packages: Set<String>) {
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putStringSet(KEY_BLOCKED_MIRROR_PKGS, HashSet(packages))
+            .apply()
+    }
+
+    fun getRecentlySeenMirrorPackages(context: Context): Map<String, String> = synchronized(recentPackagesLock) {
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val raw = prefs.getString(KEY_RECENT_MIRROR_PKGS, null) ?: return emptyMap()
+        return try {
+            val json = org.json.JSONObject(raw)
+            val result = linkedMapOf<String, String>()
+            val keys = json.keys()
+            while (keys.hasNext()) {
+                val k = keys.next()
+                val v = json.optString(k, "")
+                if (k.isNotBlank() && v.isNotBlank()) result[k] = v
+            }
+            result
+        } catch (_: Exception) {
+            emptyMap()
+        }
+    }
+
+    fun recordRecentlySeenMirrorPackage(context: Context, packageName: String, appName: String) {
+        if (packageName.isBlank()) return
+        val cleanLabel = appName.ifBlank { packageName }
+        synchronized(recentPackagesLock) {
+            val existing = getRecentlySeenMirrorPackages(context).toMutableMap()
+            if (existing[packageName] == cleanLabel) return
+            existing[packageName] = cleanLabel
+            // Bound map size to 60 entries
+            while (existing.size > 60) {
+                val oldest = existing.keys.firstOrNull() ?: break
+                existing.remove(oldest)
+            }
+            val json = org.json.JSONObject()
+            for ((k, v) in existing) json.put(k, v)
+            context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .edit()
+                .putString(KEY_RECENT_MIRROR_PKGS, json.toString())
+                .apply()
+        }
+    }
 }

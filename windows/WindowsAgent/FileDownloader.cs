@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 
 using System.Collections.Generic;
 
@@ -266,6 +266,8 @@ namespace WindowsAgent
 
                     {
 
+                        if (!App.SyncEngine.IsHotspotMode)
+                            throw new System.Security.SecurityException($"Refusing unencrypted download on Wi-Fi LAN (X-Encryption-Mode={encryptionMode})");
                         var buffer = new byte[64 * 1024];
 
                         int bytesRead;
