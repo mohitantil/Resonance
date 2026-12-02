@@ -1,6 +1,11 @@
 package com.example.devicesync
 
 import com.example.devicesync.crypto.SessionCrypto
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -231,14 +236,25 @@ class UploadValidationAndBoundsTest {
     }
 
     @Test
-    fun `computeTransferTimeoutMs scales reasonably with 3 to 25 min bounds and 45s stall timeout`() {
+    fun `computeTransferTimeoutMs scales reasonably with 3 to 45 min bounds and 45s stall timeout`() {
         assertEquals(10_000, FileTransferManager.TRANSFER_CONNECT_TIMEOUT_MS)
         assertEquals(45_000, FileTransferManager.TRANSFER_STALL_TIMEOUT_MS)
 
         val gb = 1024L * 1024L * 1024L
         assertEquals(3L * 60_000L, FileTransferManager.computeTransferTimeoutMs(10L * 1024L * 1024L))
-        assertEquals((4.5 * 60_000L).toLong(), FileTransferManager.computeTransferTimeoutMs(gb))
-        assertEquals((14.5 * 60_000L).toLong(), FileTransferManager.computeTransferTimeoutMs(5L * gb))
-        assertEquals(25L * 60_000L, FileTransferManager.computeTransferTimeoutMs(15L * gb))
+        assertEquals(7L * 60_000L, FileTransferManager.computeTransferTimeoutMs(gb))
+        assertEquals(27L * 60_000L, FileTransferManager.computeTransferTimeoutMs(5L * gb))
+        assertEquals(45L * 60_000L, FileTransferManager.computeTransferTimeoutMs(15L * gb))
+    }
+
+    @Test
+    fun `reportTransferFailure emits non-blank errors to failureEvents`() = runBlocking {
+        val captured = CompletableDeferred<String>()
+        val collector = launch(start = CoroutineStart.UNDISPATCHED) {
+            captured.complete(FileTransferManager.failureEvents.first())
+        }
+        FileTransferManager.reportTransferFailure("Send failed (stalled (no progress for 45s)): demo.mp4")
+        assertEquals("Send failed (stalled (no progress for 45s)): demo.mp4", captured.await())
+        collector.cancel()
     }
 }

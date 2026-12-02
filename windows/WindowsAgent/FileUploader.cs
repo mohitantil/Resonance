@@ -35,17 +35,17 @@ namespace WindowsAgent
 
         public static readonly TimeSpan TransferStallTimeout = TimeSpan.FromSeconds(45);
         public static readonly TimeSpan MinTransferTimeout = TimeSpan.FromMinutes(3);
-        public static readonly TimeSpan MaxTransferTimeout = TimeSpan.FromMinutes(25);
+        public static readonly TimeSpan MaxTransferTimeout = TimeSpan.FromMinutes(45);
 
         /// <summary>
-        /// Computes a total transfer deadline scaled by file size (2 min base + 2.5 min/GB,
-        /// clamped to 3..25 minutes) paired with a 45s idle-stall watchdog.
+        /// Computes a total transfer deadline scaled by file size (2 min base + 5 min/GB,
+        /// clamped to 3..45 minutes) paired with a 45s idle-stall watchdog.
         /// </summary>
         public static TimeSpan ComputeTransferTimeout(long fileSizeBytes)
         {
             if (fileSizeBytes <= 0) return MinTransferTimeout;
             double gb = fileSizeBytes / (1024.0 * 1024.0 * 1024.0);
-            double minutes = 2.0 + (2.5 * gb);
+            double minutes = 2.0 + (5.0 * gb);
             return TimeSpan.FromMinutes(Math.Clamp(minutes, MinTransferTimeout.TotalMinutes, MaxTransferTimeout.TotalMinutes));
         }
 
@@ -240,8 +240,7 @@ namespace WindowsAgent
             }
             catch (OperationCanceledException)
             {
-                string reason = timeoutScope.TimedOutStall ? "stalled (no progress for 45s)" : "timed out";
-                StatusChanged?.Invoke($"Upload {reason}: {fileName}");
+                StatusChanged?.Invoke($"Upload {timeoutScope.TimeoutReason}: {fileName}");
                 return false;
             }
             catch (Exception ex)
@@ -472,6 +471,7 @@ namespace WindowsAgent
         public CancellationToken Token => _linkedCts.Token;
         public bool TimedOutOverall => _overallCts.IsCancellationRequested;
         public bool TimedOutStall => _stallCts.IsCancellationRequested;
+        public string TimeoutReason => TimedOutStall ? "stalled (no progress for 45s)" : "timed out";
 
         public TransferTimeoutScope(long fileSizeBytes, CancellationToken outerCt, TimeSpan? stallTimeout = null, TimeSpan? overallTimeout = null)
         {

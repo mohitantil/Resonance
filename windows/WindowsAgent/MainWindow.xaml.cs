@@ -322,7 +322,8 @@ public partial class MainWindow : Window
             Timestamp = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()
         });
         _ = Dispatcher.BeginInvoke(RefreshTransfers);
-        ShowSnackbar($"Transfer failed: {item.FileName}", isSuccess: false);
+        var label = item.Cancellation.IsCancellationRequested ? "Transfer cancelled" : "Transfer failed";
+        ShowSnackbar($"{label}: {item.FileName}", isSuccess: false);
     }
 
     private void OnStatusChanged(string status)

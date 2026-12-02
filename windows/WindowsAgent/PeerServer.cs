@@ -65,6 +65,8 @@ namespace WindowsAgent
         private readonly ClipboardSyncEngine _syncEngine;
         private readonly int _port;
 
+        internal TimeSpan? UploadStallTimeoutOverride { get; set; }
+
         private TcpListener? _listener;
         private CancellationTokenSource? _cts;
 
@@ -271,8 +273,7 @@ namespace WindowsAgent
                 }
                 if (!ct.IsCancellationRequested && (timeoutScope.TimedOutStall || timeoutScope.TimedOutOverall))
                 {
-                    string reason = timeoutScope.TimedOutStall ? "stalled (no progress for 45s)" : "timed out";
-                    StatusChanged?.Invoke($"Send {reason}: {info.FileName}");
+                    StatusChanged?.Invoke($"Send {timeoutScope.TimeoutReason}: {info.FileName}");
                 }
                 return false;
             }
@@ -869,7 +870,7 @@ namespace WindowsAgent
                     ? new BoundedReadStream(bodyStream, contentLength)
                     : bodyStream;
 
-            using var receiveTimeout = new TransferTimeoutScope(fileSize, ct);
+            using var receiveTimeout = new TransferTimeoutScope(fileSize, ct, stallTimeout: UploadStallTimeoutOverride);
             var transferCt = receiveTimeout.Token;
 
             try
@@ -951,7 +952,7 @@ namespace WindowsAgent
             catch (OperationCanceledException) when (!ct.IsCancellationRequested && (receiveTimeout.TimedOutStall || receiveTimeout.TimedOutOverall))
             {
                 if (File.Exists(partPath)) { try { File.Delete(partPath); } catch { } }
-                string reason = receiveTimeout.TimedOutStall ? "stalled (no progress for 45s)" : "timed out";
+                string reason = receiveTimeout.TimeoutReason;
                 RecordFailedReceive(transferId, safeName, fileSize, mimeType);
                 StatusChanged?.Invoke($"Receive {reason}: {safeName}");
                 await WriteJsonResponseAsync(responseStream, 408, "Request Timeout", JsonConvert.SerializeObject(new { error = $"upload {reason}" }));

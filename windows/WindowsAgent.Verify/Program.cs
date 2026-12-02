@@ -49,7 +49,8 @@ public static class Program
             await RunTestAsync("17. NotificationEngine PNG validation, silent toggle & ClearOnExit RAM+icon_cache wipe", () => TestNotificationEngineExitWipeAndPngValidationAsync(tempDir));
             await RunTestAsync("18. ShellIntegration.ResolveLaunchSpec dotnet+dll vs apphost unit test seam", TestShellIntegrationLaunchSpecAsync);
             await RunTestAsync("19. FileDownloader rejects X-Encryption-Mode NONE on shared Wi-Fi LAN", () => TestFileDownloaderRejectsUnencryptedLanAsync(tempDir));
-            await RunTestAsync("20. ComputeTransferTimeout bounds (3..25m, zero 4h waits) & TransferTimeoutScope stall watchdog", TestTransferTimeoutBudgetAndStallWatchdogAsync);
+            await RunTestAsync("20. ComputeTransferTimeout bounds (3..45m, zero 4h waits) & TransferTimeoutScope stall watchdog", TestTransferTimeoutBudgetAndStallWatchdogAsync);
+            await RunTestAsync("21. PeerServer /upload 408 stall + failed DB record & TransferQueue.Cancel single TransferFailed", () => TestPeerServerStall408AndQueueCancelAsync(tempDir));
         }
         finally
         {
@@ -1184,9 +1185,9 @@ public static class Program
     {
         Assert(FileUploader.TransferStallTimeout == TimeSpan.FromSeconds(45), "Expected 45s stall watchdog");
         Assert(FileUploader.ComputeTransferTimeout(10L * 1024L * 1024L) == TimeSpan.FromMinutes(3), "Small transfer floor mismatch");
-        Assert(FileUploader.ComputeTransferTimeout(1L * 1024L * 1024L * 1024L) == TimeSpan.FromMinutes(4.5), "1 GB budget mismatch");
-        Assert(FileUploader.ComputeTransferTimeout(5L * 1024L * 1024L * 1024L) == TimeSpan.FromMinutes(14.5), "5 GB budget mismatch");
-        Assert(FileUploader.ComputeTransferTimeout(15L * 1024L * 1024L * 1024L) == TimeSpan.FromMinutes(25), "15 GB max ceiling mismatch");
+        Assert(FileUploader.ComputeTransferTimeout(1L * 1024L * 1024L * 1024L) == TimeSpan.FromMinutes(7), "1 GB budget mismatch");
+        Assert(FileUploader.ComputeTransferTimeout(5L * 1024L * 1024L * 1024L) == TimeSpan.FromMinutes(27), "5 GB budget mismatch");
+        Assert(FileUploader.ComputeTransferTimeout(15L * 1024L * 1024L * 1024L) == TimeSpan.FromMinutes(45), "15 GB max ceiling mismatch");
 
         using (var stallScope = new TransferTimeoutScope(
                    1024L * 1024L,
@@ -1204,6 +1205,7 @@ public static class Program
             await Task.Delay(250);
             Assert(stallScope.Token.IsCancellationRequested && stallScope.TimedOutStall && !stallScope.TimedOutOverall,
                 "Stall watchdog must cancel promptly after idle gap");
+            Assert(stallScope.TimeoutReason == "stalled (no progress for 45s)", "Unexpected stall TimeoutReason");
         }
 
         using (var overallScope = new TransferTimeoutScope(
@@ -1215,6 +1217,113 @@ public static class Program
             await Task.Delay(220);
             Assert(overallScope.Token.IsCancellationRequested && overallScope.TimedOutOverall,
                 "Overall ceiling must cancel runaway transfer");
+            Assert(overallScope.TimeoutReason == "timed out", "Unexpected overall TimeoutReason");
+        }
+    }
+
+    private static async Task TestPeerServerStall408AndQueueCancelAsync(string tempDir)
+    {
+        // A. PeerServer POST /upload stall -> HTTP 408 + DB "failed" record + .part cleanup
+        var dlFolder = Path.Combine(tempDir, "dl_stall_" + Guid.NewGuid().ToString("N"));
+        var db = new ClipboardDatabase(Path.Combine(tempDir, $"db_{Guid.NewGuid():N}.db"));
+        var settings = new StorageSettings(Path.Combine(tempDir, "cfg_stall"), dlFolder);
+        int port = GetFreeTcpPort();
+        var server = new PeerServer(db, settings, new ClipboardSyncEngine(db, settings), port)
+        {
+            UploadStallTimeoutOverride = TimeSpan.FromMilliseconds(180)
+        };
+        var idKeys = SeedTrustedPeer(db, "peer-stall-1", "StallPeer", "android");
+        server.Start();
+
+        try
+        {
+            using var ws = new ClientWebSocket();
+            await ws.ConnectAsync(new Uri($"ws://127.0.0.1:{port}/sync"), CancellationToken.None);
+            var c = new SessionCrypto();
+            c.GenerateKeyPair();
+            await SendWsTextAsync(ws, CreateSignedKeyExchangeJson("peer-stall-1", "StallPeer", "android", c.GetPublicKeyBase64(), idKeys));
+            var kxObj = JObject.Parse(await RecvWsTextAsync(ws));
+            var token = kxObj["sessionToken"]!.ToString();
+
+            using var tcp = new TcpClient();
+            await tcp.ConnectAsync(IPAddress.Loopback, port);
+            using var ns = tcp.GetStream();
+            var reqText =
+                "POST /upload HTTP/1.1\r\n" +
+                $"Host: 127.0.0.1:{port}\r\n" +
+                $"Authorization: Bearer {token}\r\n" +
+                "X-Transfer-Id: stall-up-1\r\n" +
+                "X-File-Name: stalled.bin\r\n" +
+                "X-File-Size: 1000\r\n" +
+                "X-Encryption-Mode: CHUNKED_AES_GCM\r\n" +
+                "Transfer-Encoding: chunked\r\n\r\n";
+            await ns.WriteAsync(Encoding.ASCII.GetBytes(reqText));
+            await ns.FlushAsync();
+
+            var respBuf = new byte[4096];
+            using var respMs = new MemoryStream();
+            using var readCts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+            int n;
+            while ((n = await ns.ReadAsync(respBuf, readCts.Token)) > 0)
+                respMs.Write(respBuf, 0, n);
+            var respText = Encoding.ASCII.GetString(respMs.ToArray());
+            Assert(respText.StartsWith("HTTP/1.1 408 Request Timeout", StringComparison.Ordinal),
+                $"Expected 408 Request Timeout on stalled upload, got: {respText}");
+            Assert(respText.Contains("stalled", StringComparison.Ordinal), "Expected stalled reason in 408 JSON body");
+
+            var failedRow = db.GetAllTransfers().FirstOrDefault(t => t.TransferId == "stall-up-1");
+            Assert(failedRow != null && failedRow.Status == "failed" && failedRow.LocalPath == null,
+                "Expected failed transfer row persisted in DB after upload stall");
+            Assert(!File.Exists(Path.Combine(dlFolder, "stalled.bin.part")), "Expected .part file cleaned up after stall");
+        }
+        finally { server.Stop(); }
+
+        // B. TransferQueue.Cancel during active download fires TransferFailed at most once
+        var holdListener = new TcpListener(IPAddress.Loopback, 0);
+        holdListener.Start();
+        int holdPort = ((IPEndPoint)holdListener.LocalEndpoint).Port;
+        using var holdCts = new CancellationTokenSource();
+        var serverTask = Task.Run(async () =>
+        {
+            try
+            {
+                using var c = await holdListener.AcceptTcpClientAsync(holdCts.Token);
+                using var ns = c.GetStream();
+                var b = new byte[1024];
+                _ = await ns.ReadAsync(b, holdCts.Token);
+                await Task.Delay(3000, holdCts.Token);
+            }
+            catch { }
+        });
+
+        try
+        {
+            App.FileDownloader.UpdateEndpoint("127.0.0.1", holdPort);
+            var queue = new TransferQueue();
+            int failEvents = 0;
+            queue.TransferFailed += _ => Interlocked.Increment(ref failEvents);
+
+            queue.EnqueueDownloads(new[]
+            {
+                new TransferInfo { Token = "tok-cancel-once", FileName = "hold.bin", MimeType = "application/octet-stream", Size = 1024 }
+            });
+
+            var item = queue.Items[0];
+            var waitUntil = DateTime.UtcNow.AddSeconds(2);
+            while (item.Status != TransferStatus.InProgress && DateTime.UtcNow < waitUntil)
+                await Task.Delay(20);
+            Assert(item.Status == TransferStatus.InProgress, $"Expected item InProgress before Cancel, got {item.Status}");
+
+            queue.Cancel(item.Id);
+            await Task.Delay(300);
+            Assert(Volatile.Read(ref failEvents) == 1, $"Expected TransferFailed once on Cancel, got {failEvents}");
+            Assert(item.Status == TransferStatus.Failed, "Expected Cancelled item status Failed");
+        }
+        finally
+        {
+            holdCts.Cancel();
+            try { holdListener.Stop(); } catch { }
+            await serverTask;
         }
     }
 

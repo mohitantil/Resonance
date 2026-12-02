@@ -333,6 +333,7 @@ namespace WindowsAgent
             long maxTransferBytes = FileUploader.GetMaxTransferBytes(isHotspot);
             if (info.Size < 0 || info.Size > maxTransferBytes) return false;
             using var timeoutScope = new TransferTimeoutScope(info.Size, ct);
+            bool completed = false;
 
 
 
@@ -686,69 +687,31 @@ namespace WindowsAgent
 
 
                 lock (_enqueuedTokens) { _enqueuedTokens.Remove(info.Token); }
+                completed = true;
                 return true;
-
-
-
             }
-
-
-
             catch (OperationCanceledException) when (ct.IsCancellationRequested)
             {
-                if (tempFilePath != null && File.Exists(tempFilePath))
-                {
-                    try { File.Delete(tempFilePath); } catch { }
-                }
                 StatusChanged?.Invoke($"Download cancelled: {info.FileName}");
                 return false;
             }
             catch (OperationCanceledException)
             {
-                if (tempFilePath != null && File.Exists(tempFilePath))
-                {
-                    try { File.Delete(tempFilePath); } catch { }
-                }
-                string reason = timeoutScope.TimedOutStall ? "stalled (no progress for 45s)" : "timed out";
-                StatusChanged?.Invoke($"Download {reason}: {info.FileName}");
+                StatusChanged?.Invoke($"Download {timeoutScope.TimeoutReason}: {info.FileName}");
                 return false;
             }
             catch (Exception ex)
-
-
-
             {
-
-
-
-                if (tempFilePath != null && File.Exists(tempFilePath))
-
-
-
-                {
-
-
-
-                    try { File.Delete(tempFilePath); } catch { }
-
-
-
-                }
-
-
-
                 StatusChanged?.Invoke($"Download failed: {info.FileName}");
-
-
-
                 Debug.WriteLine($"FileDownloader: Download error: {ex}");
-
-
-
                 return false;
-
-
-
+            }
+            finally
+            {
+                if (!completed && tempFilePath != null && File.Exists(tempFilePath))
+                {
+                    try { File.Delete(tempFilePath); } catch { }
+                }
             }
 
 

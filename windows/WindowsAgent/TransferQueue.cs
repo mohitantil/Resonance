@@ -506,93 +506,55 @@ namespace WindowsAgent
 
 
         public void EnqueueDownloads(IEnumerable<TransferInfo> transfers)
-
         {
-
             var items = new List<TransferQueueItem>();
-
-            Application.Current?.Dispatcher.Invoke(() =>
-
+            void Populate()
             {
-
                 foreach (var t in transfers)
-
                 {
-
                     var item = new TransferQueueItem
-
                     {
-
                         FileName      = t.FileName,
-
                         Direction     = "Download",
-
                         MimeType      = t.MimeType,
-
                         DownloadToken = t.Token,
-
                         TotalBytes    = t.Size
-
                     };
-
                     Items.Add(item);
-
                     items.Add(item);
-
                 }
+            }
 
-            });
+            var dispatcher = Application.Current?.Dispatcher;
+            if (dispatcher != null)
+                dispatcher.Invoke(Populate);
+            else
+                Populate();
 
             NotifyActiveState();
-
             _ = ProcessItemsAsync(items);
-
         }
 
-
-
         public void Cancel(string itemId)
-
         {
-
             var item = Items.FirstOrDefault(i => i.Id == itemId);
-
-            if (item != null && item.Status != TransferStatus.Done)
-
+            if (item != null && item.IsActive)
             {
-
-                var wasPendingDownload = item.Status == TransferStatus.Pending &&
-
-                                         item.Direction == "Download" &&
-
-                                         item.DownloadToken != null;
-
-
+                var shouldNotifyDownloadFail = item.Direction == "Download" && item.DownloadToken != null;
 
                 item.Status = TransferStatus.Failed;
-
                 item.CompletedAtUtc = DateTime.UtcNow;
-
                 item.Cancellation.Cancel();
 
-
-
-                if (wasPendingDownload && item.DownloadToken != null)
-
+                if (shouldNotifyDownloadFail && item.DownloadToken != null)
                 {
-
                     _ = App.FileDownloader.NotifyTransferFailedAsync(item.DownloadToken);
-
                 }
 
                 TransferFailed?.Invoke(item);
-
                 NotifyActiveState();
-
                 _ = Task.Delay(4000).ContinueWith(_ => NotifyActiveState());
-
             }
-
         }
 
 
@@ -683,7 +645,7 @@ namespace WindowsAgent
 
 
 
-                if (item.Cancellation.IsCancellationRequested) break;
+                if (item.Cancellation.IsCancellationRequested) return;
 
 
 
@@ -705,7 +667,7 @@ namespace WindowsAgent
 
                     {
 
-                        break;
+                        return;
 
                     }
 
