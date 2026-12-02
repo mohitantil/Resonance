@@ -22,9 +22,16 @@ namespace WindowsAgent
 
     {
 
-        public const long MaxTransferBytes = 5L * 1024L * 1024L * 1024L; // 5 GB
+        public const long MaxWifiTransferBytes = 5L * 1024L * 1024L * 1024L; // 5 GB over Shared Wi-Fi
+
+        public const long MaxHotspotTransferBytes = 15L * 1024L * 1024L * 1024L; // 15 GB over Direct Hotspot
+
+        public const long MaxTransferBytes = MaxHotspotTransferBytes;
 
         public const long WifiSafeEncryptedThreshold = 500L * 1024L * 1024L; // 500 MB
+
+        public static long GetMaxTransferBytes(bool isHotspot) =>
+            isHotspot ? MaxHotspotTransferBytes : MaxWifiTransferBytes;
 
 
 
@@ -72,8 +79,10 @@ namespace WindowsAgent
             Action<long, long>? onProgress = null,
             string? transferId = null)
         {
+            bool isHotspot = App.SyncEngine.IsHotspotMode;
+            long maxBytes = GetMaxTransferBytes(isHotspot);
             var fileInfo = new FileInfo(filePath);
-            if (!fileInfo.Exists || fileInfo.Length > MaxTransferBytes) return false;
+            if (!fileInfo.Exists || fileInfo.Length > maxBytes) return false;
 
             var fileName = fileInfo.Name;
             var fileSize = fileInfo.Length;
@@ -90,7 +99,7 @@ namespace WindowsAgent
                 }
 
                 // Mode A (Hotspot): Raw stream; Mode B (Shared Wi-Fi): 64 KB Chunked AES-256-GCM
-                bool encryptStream = !App.SyncEngine.IsHotspotMode;
+                bool encryptStream = !isHotspot;
 
                 var url = $"http://{targetIp}:{_signalingPort}/upload";
                 using var request = new HttpRequestMessage(HttpMethod.Post, url);

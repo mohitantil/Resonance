@@ -925,6 +925,16 @@ class SyncForegroundService : Service() {
 
                             }
 
+                            val maxForSession = FileTransferManager.maxTransferBytesForNetwork(clientSession.isHotspot)
+
+                            if (info.size > maxForSession) {
+
+                                call.respondText("""{"error":"file exceeds network transfer limit"}""", ContentType.Application.Json, HttpStatusCode.PayloadTooLarge)
+
+                                return@get
+
+                            }
+
                             // Mode A (Hotspot client) = Raw stream; Mode B (Shared Wi-Fi client) = Chunked AES-256-GCM
 
                             val useEncryption = !clientSession.isHotspot
@@ -1131,7 +1141,9 @@ class SyncForegroundService : Service() {
 
                             }
 
-                            val sizeValidation = validateUploadFileSize(call.request.header("X-File-Size"))
+                            val maxForSession = FileTransferManager.maxTransferBytesForNetwork(clientSession.isHotspot)
+
+                            val sizeValidation = validateUploadFileSize(call.request.header("X-File-Size"), maxTransferBytes = maxForSession)
 
                             if (sizeValidation is UploadSizeValidation.Invalid) {
 
@@ -1229,7 +1241,7 @@ class SyncForegroundService : Service() {
 
                             var lastNotifiedTimeMs = 0L
 
-                            val maxAllowedBytes = minOf(fileSize, FileTransferManager.MAX_TRANSFER_BYTES)
+                            val maxAllowedBytes = minOf(fileSize, maxForSession)
 
                             try {
 
@@ -1283,7 +1295,7 @@ class SyncForegroundService : Service() {
 
                                                     expectedSize = fileSize,
 
-                                                    maxTransferBytes = FileTransferManager.MAX_TRANSFER_BYTES,
+                                                    maxTransferBytes = maxForSession,
 
                                                     onBytesCopied = onProgress
 

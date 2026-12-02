@@ -48,12 +48,24 @@ internal data class RegisteredTransferSummary(
 
 internal object ShareFlowLogic {
 
-    fun buildRejectedExceedsMaxResult(fileName: String, sizeBytes: Long): ShareResult {
+    fun buildRejectedExceedsMaxResult(
+        fileName: String,
+        sizeBytes: Long,
+        maxAllowedBytes: Long = FileTransferManager.MAX_WIFI_TRANSFER_BYTES,
+        isHotspotMode: Boolean = false
+    ): ShareResult {
         val formatted = FormatUtils.formatBytes(sizeBytes)
+        val limitGb = maxAllowedBytes / (1024L * 1024L * 1024L)
+        val limitLabel = "${limitGb} GB"
+        val hint = if (!isHotspotMode && sizeBytes <= FileTransferManager.MAX_HOTSPOT_TRANSFER_BYTES) {
+            " Connect via Direct Hotspot to send up to 15 GB."
+        } else {
+            ""
+        }
         return ShareResult(
             isSuccess = false,
-            title = "File Exceeds 5 GB Limit",
-            detail = "$fileName ($formatted) is larger than the 5 GB max.",
+            title = "File Exceeds $limitLabel Limit",
+            detail = "$fileName ($formatted) is larger than the $limitLabel max.$hint",
             count = 0
         )
     }
@@ -108,7 +120,9 @@ internal class ShareReceiverCoordinator<T>(
                 ShareUiState.Completed(
                     ShareFlowLogic.buildRejectedExceedsMaxResult(
                         fileName = decision.fileName,
-                        sizeBytes = decision.sizeBytes
+                        sizeBytes = decision.sizeBytes,
+                        maxAllowedBytes = decision.maxAllowedBytes,
+                        isHotspotMode = decision.isHotspotMode
                     )
                 )
             }
@@ -171,7 +185,12 @@ class ShareReceiverViewModel(application: Application) : AndroidViewModel(applic
         evaluatePreFlight = { uris ->
             when (val result = FileTransferManager.evaluatePreFlight(getApplication(), uris)) {
                 is FileTransferManager.PreFlightResult.RejectedExceedsMax ->
-                    FileTransferManager.PreFlightDecision.RejectedExceedsMax(result.fileName, result.sizeBytes)
+                    FileTransferManager.PreFlightDecision.RejectedExceedsMax(
+                        fileName = result.fileName,
+                        sizeBytes = result.sizeBytes,
+                        maxAllowedBytes = result.maxAllowedBytes,
+                        isHotspotMode = result.isHotspotMode
+                    )
                 is FileTransferManager.PreFlightResult.WarnSwitchToHotspot ->
                     FileTransferManager.PreFlightDecision.WarnSwitchToHotspot(result.totalBytes)
                 is FileTransferManager.PreFlightResult.Ready ->

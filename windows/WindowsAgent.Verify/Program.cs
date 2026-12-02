@@ -33,7 +33,7 @@ public static class Program
             await RunTestAsync("1. SessionCrypto ECDH + UTF-8/Emoji + multi-chunk + boundary + tamper rejection", TestSessionCryptoAsync);
             await RunTestAsync("2. ClipboardDatabase dedup, cap=10, and trusted_devices lifecycle", () => TestDatabaseAsync(tempDir));
             await RunTestAsync("3. PeerServer /hello + PolicyViolation on decline + Trusted auto-approve + E2EE clipboard", () => TestPeerServerPairingAndClipboardAsync(tempDir));
-            await RunTestAsync("4. PeerServer /upload security bounds (401, no-NONE on WiFi, >5GB rejected, traversal sanitized)", () => TestPeerServerUploadSecurityAsync(tempDir));
+            await RunTestAsync("4. PeerServer /upload security bounds (401, no-NONE on WiFi, 5GB WiFi vs 15GB Hotspot limits)", () => TestPeerServerUploadSecurityAsync(tempDir));
             await RunTestAsync("5. PeerServer bidirectional large chunked AES-GCM upload & ServeUploadAsync download + mid-transfer disconnect", () => TestPeerServerLargeTransfersAndDisconnectAsync(tempDir));
             await RunTestAsync("6. PeerServer RevokeAndDisconnectDeviceAsync closes WS 1008 & wipes trust", () => TestPeerServerRevocationAsync(tempDir));
             await RunTestAsync("7. PeerServer 4 MB large encrypted upload + ping/pong keepalive heartbeat", () => TestLarge4MbAndHeartbeatAsync(tempDir));
@@ -285,14 +285,18 @@ public static class Program
             var rNone = await http.SendAsync(reqNone);
             Assert(rNone.StatusCode == HttpStatusCode.BadRequest, $"Expected 400 rejecting NONE on non-hotspot, got {rNone.StatusCode}");
 
-            // 3. Oversized >5GB rejected
+            // 3. Oversized >5GB rejected on Shared Wi-Fi LAN, while Hotspot cap supports up to 15GB
             var reqHuge = new HttpRequestMessage(HttpMethod.Post, $"http://127.0.0.1:{port}/upload");
             reqHuge.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
-            reqHuge.Headers.Add("X-File-Size", (FileUploader.MaxTransferBytes + 1).ToString());
+            reqHuge.Headers.Add("X-File-Size", (FileUploader.MaxWifiTransferBytes + 1).ToString());
             reqHuge.Headers.Add("X-Encryption-Mode", "CHUNKED_AES_GCM");
             reqHuge.Content = new ByteArrayContent(Array.Empty<byte>());
             var rHuge = await http.SendAsync(reqHuge);
-            Assert(rHuge.StatusCode == HttpStatusCode.BadRequest, $"Expected 400 for >5GB header, got {rHuge.StatusCode}");
+            Assert(rHuge.StatusCode == HttpStatusCode.BadRequest, $"Expected 400 for >5GB Wi-Fi header, got {rHuge.StatusCode}");
+
+            Assert(FileUploader.GetMaxTransferBytes(isHotspot: false) == 5L * 1024L * 1024L * 1024L, "Expected 5 GB limit on Shared Wi-Fi");
+            Assert(FileUploader.GetMaxTransferBytes(isHotspot: true) == 15L * 1024L * 1024L * 1024L, "Expected 15 GB limit on Direct Hotspot");
+            Assert(14L * 1024L * 1024L * 1024L <= FileUploader.GetMaxTransferBytes(isHotspot: true), "Expected 14 GB to fit within Hotspot limit");
         }
         finally { server.Stop(); }
     }

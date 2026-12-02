@@ -9,6 +9,7 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -16,6 +17,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.HelpOutline
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -56,6 +58,7 @@ fun SyncScreen(viewModel: SyncViewModel) {
     var showSettings by remember { mutableStateOf(false) }
     var showMirroredApps by remember { mutableStateOf(false) }
     var showAvailableDevices by remember { mutableStateOf(false) }
+    var showHelpGuide by remember { mutableStateOf(false) }
     val snackbarHostState = remember { SnackbarHostState() }
     val coroutineScope = rememberCoroutineScope()
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -317,7 +320,44 @@ fun SyncScreen(viewModel: SyncViewModel) {
 
                 Spacer(modifier = Modifier.height(12.dp))
 
-                Text(text = "📁 Transfer Activity", color = SyncColors.Subtext, fontSize = 13.sp, fontWeight = FontWeight.Medium)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "📁 Transfer Activity",
+                        color = SyncColors.Subtext,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Medium
+                    )
+                    Surface(
+                        color = SyncColors.Surface1,
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(14.dp))
+                            .clickable { showHelpGuide = true }
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                        ) {
+                            Text(
+                                text = "Quick Share & Limits",
+                                color = SyncColors.Text,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Medium
+                            )
+                            Spacer(modifier = Modifier.width(5.dp))
+                            Icon(
+                                imageVector = Icons.AutoMirrored.Filled.HelpOutline,
+                                contentDescription = "User Guide & Transfer Limits",
+                                tint = SyncColors.Mauve,
+                                modifier = Modifier.size(16.dp)
+                            )
+                        }
+                    }
+                }
                 Spacer(modifier = Modifier.height(6.dp))
 
                 LazyColumn(modifier = Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -541,6 +581,10 @@ fun SyncScreen(viewModel: SyncViewModel) {
                 TextButton(onClick = { showSettings = false }) { Text("Cancel", color = SyncColors.Overlay) }
             }
         )
+    }
+
+    if (showHelpGuide) {
+        HelpGuideDialog(onDismiss = { showHelpGuide = false })
     }
 
     if (showMirroredApps) {

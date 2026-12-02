@@ -235,7 +235,12 @@ class SyncViewModel(application: Application) : AndroidViewModel(application) {
             when (val preFlight = FileTransferManager.evaluatePreFlight(getApplication(), uris)) {
                 is FileTransferManager.PreFlightResult.RejectedExceedsMax -> {
                     val formatted = FormatUtils.formatBytes(preFlight.sizeBytes)
-                    showStatus("Rejected: ${preFlight.fileName} ($formatted) exceeds 5 GB max limit")
+                    val message = if (preFlight.isHotspotMode) {
+                        "Rejected: ${preFlight.fileName} ($formatted) exceeds 15 GB Direct Hotspot limit"
+                    } else {
+                        "Rejected: ${preFlight.fileName} ($formatted) exceeds 5 GB Wi-Fi limit (use Direct Hotspot for up to 15 GB)"
+                    }
+                    showStatus(message)
                 }
                 is FileTransferManager.PreFlightResult.WarnSwitchToHotspot -> {
                     pendingWifiLargeWarning = preFlight

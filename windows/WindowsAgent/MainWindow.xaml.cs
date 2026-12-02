@@ -719,6 +719,18 @@ public partial class MainWindow : Window
         }
     }
 
+    // ─── Help & Feature Guide Dialog ────────────────────────────────────
+
+    private void HelpBtn_Click(object sender, RoutedEventArgs e)
+    {
+        HelpOverlay.Visibility = Visibility.Visible;
+    }
+
+    private void HelpClose_Click(object sender, RoutedEventArgs e)
+    {
+        HelpOverlay.Visibility = Visibility.Collapsed;
+    }
+
     // ─── Settings Dialog ────────────────────────────────────────────────
 
     private void SettingsBtn_Click(object sender, RoutedEventArgs e)

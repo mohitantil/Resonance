@@ -205,7 +205,8 @@ namespace WindowsAgent
         {
             if (ConnectedClientsCount == 0) return false;
             var fi = new FileInfo(item.FilePath);
-            if (!fi.Exists || fi.Length > FileUploader.MaxTransferBytes) return false;
+            long maxBytes = FileUploader.GetMaxTransferBytes(AreAllClientsOnHotspot);
+            if (!fi.Exists || fi.Length > maxBytes) return false;
 
             var info = new TransferInfo
             {
@@ -723,6 +724,13 @@ namespace WindowsAgent
                 return;
             }
 
+            long sessionMaxBytes = FileUploader.GetMaxTransferBytes(session.IsHotspot);
+            if (staged.Info.Size > sessionMaxBytes)
+            {
+                await WriteJsonResponseAsync(stream, 413, "Payload Too Large", """{"error":"file exceeds network transfer limit"}""");
+                return;
+            }
+
             bool encrypt = !session.IsHotspot;
             var encMode = encrypt ? "CHUNKED_AES_GCM" : "NONE";
             var encodedName = Uri.EscapeDataString(staged.Info.FileName);
@@ -799,7 +807,8 @@ namespace WindowsAgent
                 return;
             }
 
-            if (!long.TryParse(header.GetHeader("x-file-size"), out long fileSize) || fileSize < 0 || fileSize > FileUploader.MaxTransferBytes)
+            long sessionMaxBytes = FileUploader.GetMaxTransferBytes(session.IsHotspot);
+            if (!long.TryParse(header.GetHeader("x-file-size"), out long fileSize) || fileSize < 0 || fileSize > sessionMaxBytes)
             {
                 await WriteJsonResponseAsync(responseStream, 400, "Bad Request", """{"error":"invalid file size"}""");
                 return;
@@ -855,7 +864,7 @@ namespace WindowsAgent
                 {
                     if (encMode == "CHUNKED_AES_GCM")
                     {
-                        var maxAllowed = fileSize > 0 ? Math.Min(fileSize, FileUploader.MaxTransferBytes) : FileUploader.MaxTransferBytes;
+                        var maxAllowed = fileSize > 0 ? Math.Min(fileSize, sessionMaxBytes) : sessionMaxBytes;
                         totalWritten = await session.Crypto.DecryptStreamChunkedAsync(
                             inputStream,
                             fs,
@@ -879,8 +888,8 @@ namespace WindowsAgent
                         {
                             await fs.WriteAsync(buffer.AsMemory(0, r), ct);
                             totalWritten += r;
-                            if (totalWritten > FileUploader.MaxTransferBytes)
-                                throw new IOException("Upload exceeds 5 GB limit");
+                            if (totalWritten > sessionMaxBytes)
+                                throw new IOException($"Upload exceeds {(session.IsHotspot ? "15 GB" : "5 GB")} limit");
                             var pct = fileSize > 0 ? (int)((totalWritten * 100L) / fileSize) : 0;
                             if (pct != lastPct)
                             {

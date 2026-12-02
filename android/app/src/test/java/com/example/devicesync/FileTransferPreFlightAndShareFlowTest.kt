@@ -13,7 +13,8 @@ import org.junit.Test
 class FileTransferPreFlightAndShareFlowTest {
 
     private val threshold = FileTransferManager.WIFI_SAFE_ENCRYPTED_THRESHOLD
-    private val maxBytes = FileTransferManager.MAX_TRANSFER_BYTES
+    private val wifiMaxBytes = FileTransferManager.MAX_WIFI_TRANSFER_BYTES
+    private val hotspotMaxBytes = FileTransferManager.MAX_HOTSPOT_TRANSFER_BYTES
 
     @Test
     fun `evaluatePreFlightSizes returns Ready at or below 500MB on shared wifi`() {
@@ -54,20 +55,55 @@ class FileTransferPreFlightAndShareFlowTest {
     }
 
     @Test
-    fun `evaluatePreFlightSizes allows exact 5GB and rejects 5GB plus 1 byte`() {
-        val exactMax = FileTransferManager.evaluatePreFlightSizes(
-            files = listOf(FileTransferManager.PreFlightFileMeta("exact5g.bin", maxBytes)),
+    fun `evaluatePreFlightSizes allows up to 15GB on hotspot and rejects 15GB plus 1 byte`() {
+        val fourteenGb = 14L * 1024L * 1024L * 1024L
+        val underHotspotCap = FileTransferManager.evaluatePreFlightSizes(
+            files = listOf(FileTransferManager.PreFlightFileMeta("movie14g.mkv", fourteenGb)),
             isHotspotMode = true
         )
-        assertEquals(FileTransferManager.PreFlightDecision.Ready(maxBytes, true), exactMax)
+        assertEquals(FileTransferManager.PreFlightDecision.Ready(fourteenGb, true), underHotspotCap)
+
+        val exactMax = FileTransferManager.evaluatePreFlightSizes(
+            files = listOf(FileTransferManager.PreFlightFileMeta("exact15g.bin", hotspotMaxBytes)),
+            isHotspotMode = true
+        )
+        assertEquals(FileTransferManager.PreFlightDecision.Ready(hotspotMaxBytes, true), exactMax)
 
         val overMax = FileTransferManager.evaluatePreFlightSizes(
-            files = listOf(FileTransferManager.PreFlightFileMeta("tooBig.bin", maxBytes + 1L)),
+            files = listOf(FileTransferManager.PreFlightFileMeta("tooBig.bin", hotspotMaxBytes + 1L)),
             isHotspotMode = true
         )
         assertEquals(
-            FileTransferManager.PreFlightDecision.RejectedExceedsMax("tooBig.bin", maxBytes + 1L),
+            FileTransferManager.PreFlightDecision.RejectedExceedsMax(
+                fileName = "tooBig.bin",
+                sizeBytes = hotspotMaxBytes + 1L,
+                maxAllowedBytes = hotspotMaxBytes,
+                isHotspotMode = true
+            ),
             overMax
+        )
+    }
+
+    @Test
+    fun `evaluatePreFlightSizes keeps 5GB limit on shared wifi and rejects 5GB plus 1 byte`() {
+        val exactWifiMax = FileTransferManager.evaluatePreFlightSizes(
+            files = listOf(FileTransferManager.PreFlightFileMeta("exact5g.bin", wifiMaxBytes)),
+            isHotspotMode = false
+        )
+        assertEquals(FileTransferManager.PreFlightDecision.WarnSwitchToHotspot(wifiMaxBytes), exactWifiMax)
+
+        val overWifiMax = FileTransferManager.evaluatePreFlightSizes(
+            files = listOf(FileTransferManager.PreFlightFileMeta("tooBigWifi.bin", wifiMaxBytes + 1L)),
+            isHotspotMode = false
+        )
+        assertEquals(
+            FileTransferManager.PreFlightDecision.RejectedExceedsMax(
+                fileName = "tooBigWifi.bin",
+                sizeBytes = wifiMaxBytes + 1L,
+                maxAllowedBytes = wifiMaxBytes,
+                isHotspotMode = false
+            ),
+            overWifiMax
         )
     }
 
@@ -161,25 +197,45 @@ class FileTransferPreFlightAndShareFlowTest {
 
     @Test
     fun `RejectedExceedsMax does not start service or auto-dismiss`() = runBlocking {
-        val events = mutableListOf<String>()
-        val files = listOf(FileTransferManager.PreFlightFileMeta("huge.iso", maxBytes + 1L))
+        val hotspotEvents = mutableListOf<String>()
+        val hotspotFiles = listOf(FileTransferManager.PreFlightFileMeta("huge.iso", hotspotMaxBytes + 1L))
 
-        val coordinator = ShareReceiverCoordinator<List<FileTransferManager.PreFlightFileMeta>>(
-            ensureServiceRunning = { events.add("start_service") },
+        val hotspotCoordinator = ShareReceiverCoordinator<List<FileTransferManager.PreFlightFileMeta>>(
+            ensureServiceRunning = { hotspotEvents.add("start_service") },
             evaluatePreFlight = { input -> FileTransferManager.evaluatePreFlightSizes(input, isHotspotMode = true) },
             registerTransfers = { _, _ ->
-                events.add("register")
+                hotspotEvents.add("register")
                 emptyList()
             }
         )
 
-        val state = coordinator.handleFileShare(files)
-        assertTrue(state is ShareUiState.Completed)
-        val result = (state as ShareUiState.Completed).result
-        assertFalse(result.isSuccess)
-        assertFalse(result.shouldAutoDismiss)
-        assertEquals("File Exceeds 5 GB Limit", result.title)
-        assertEquals(emptyList<String>(), events)
+        val hotspotState = hotspotCoordinator.handleFileShare(hotspotFiles)
+        assertTrue(hotspotState is ShareUiState.Completed)
+        val hotspotResult = (hotspotState as ShareUiState.Completed).result
+        assertFalse(hotspotResult.isSuccess)
+        assertFalse(hotspotResult.shouldAutoDismiss)
+        assertEquals("File Exceeds 15 GB Limit", hotspotResult.title)
+        assertEquals(emptyList<String>(), hotspotEvents)
+
+        val wifiEvents = mutableListOf<String>()
+        val wifiFiles = listOf(FileTransferManager.PreFlightFileMeta("movie14g.mkv", 14L * 1024L * 1024L * 1024L))
+        val wifiCoordinator = ShareReceiverCoordinator<List<FileTransferManager.PreFlightFileMeta>>(
+            ensureServiceRunning = { wifiEvents.add("start_service") },
+            evaluatePreFlight = { input -> FileTransferManager.evaluatePreFlightSizes(input, isHotspotMode = false) },
+            registerTransfers = { _, _ ->
+                wifiEvents.add("register")
+                emptyList()
+            }
+        )
+
+        val wifiState = wifiCoordinator.handleFileShare(wifiFiles)
+        assertTrue(wifiState is ShareUiState.Completed)
+        val wifiResult = (wifiState as ShareUiState.Completed).result
+        assertFalse(wifiResult.isSuccess)
+        assertFalse(wifiResult.shouldAutoDismiss)
+        assertEquals("File Exceeds 5 GB Limit", wifiResult.title)
+        assertTrue(wifiResult.detail.contains("Direct Hotspot"))
+        assertEquals(emptyList<String>(), wifiEvents)
     }
 
     @Test

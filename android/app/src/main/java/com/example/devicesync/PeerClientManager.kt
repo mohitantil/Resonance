@@ -639,7 +639,8 @@ class PeerClientManager(
         mimeType: String,
         fileSize: Long
     ) {
-        if (fileSize < 0L || fileSize > FileTransferManager.MAX_TRANSFER_BYTES) return
+        val maxForNetwork = FileTransferManager.maxTransferBytesForNetwork(isHotspotMode)
+        if (fileSize < 0L || fileSize > maxForNetwork) return
         val cleanName = java.io.File(fileName).name.replace(Regex("[\\\\/:*?\"<>|]"), "_")
         val destination = StoragePreferences.openDestinationStream(context, cleanName, mimeType) ?: return
 
@@ -670,7 +671,7 @@ class PeerClientManager(
             if (conn.responseCode != 200) throw IOException("HTTP ${conn.responseCode}")
 
             val encMode = conn.getHeaderField("X-Encryption-Mode") ?: "NONE"
-            val maxAllowed = if (fileSize > 0L) fileSize else FileTransferManager.MAX_TRANSFER_BYTES
+            val maxAllowed = if (fileSize > 0L) minOf(fileSize, maxForNetwork) else maxForNetwork
 
             val totalRead = destination.outputStream.use { outStream ->
                 BufferedInputStream(conn.inputStream, 64 * 1024).use { netIn ->
@@ -696,6 +697,7 @@ class PeerClientManager(
                             input = netIn,
                             output = outStream,
                             expectedSize = fileSize,
+                            maxTransferBytes = maxForNetwork,
                             requireExactSize = fileSize > 0L,
                             onBytesCopied = onProgress
                         )

@@ -374,11 +374,29 @@ namespace WindowsAgent
 
 
 
-            var oversize = expandedFiles.FirstOrDefault(f => f.Length > FileUploader.MaxTransferBytes);
+            bool hasConnectedPeer = App.SyncEngine.IsConnected || (App.PeerServer != null && App.PeerServer.ConnectedClientsCount > 0);
+
+            bool isHotspot = App.SyncEngine.IsConnected ? App.SyncEngine.IsHotspotMode : (App.PeerServer != null && App.PeerServer.AreAllClientsOnHotspot);
+
+            long maxLimit = hasConnectedPeer
+
+                ? FileUploader.GetMaxTransferBytes(isHotspot)
+
+                : FileUploader.MaxHotspotTransferBytes;
+
+
+
+            var oversize = expandedFiles.FirstOrDefault(f => f.Length > maxLimit);
 
             if (oversize.Path != null)
 
             {
+
+                string limitMsg = hasConnectedPeer && !isHotspot
+
+                    ? $"'{oversize.Name}' exceeds the 5 GB limit for Shared Wi-Fi.\n\nSwitch to Direct Hotspot Mode to send files up to 15 GB."
+
+                    : $"'{oversize.Name}' exceeds the 15 GB maximum transfer limit for Direct Hotspot.";
 
                 Application.Current?.Dispatcher.Invoke(() =>
 
@@ -386,7 +404,7 @@ namespace WindowsAgent
 
                     MessageBox.Show(
 
-                        $"'{oversize.Name}' exceeds the 5 GB maximum transfer limit.",
+                        limitMsg,
 
                         "DeviceSync — File Too Large",
 
@@ -402,7 +420,6 @@ namespace WindowsAgent
 
 
 
-            bool isHotspot = App.SyncEngine.IsConnected ? App.SyncEngine.IsHotspotMode : (App.PeerServer != null && App.PeerServer.AreAllClientsOnHotspot);
             if (!isHotspot && totalBatchBytes > FileUploader.WifiSafeEncryptedThreshold)
 
             {

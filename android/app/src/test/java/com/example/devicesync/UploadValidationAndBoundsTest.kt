@@ -13,10 +13,11 @@ import javax.crypto.AEADBadTagException
 
 class UploadValidationAndBoundsTest {
 
-    private val maxBytes = FileTransferManager.MAX_TRANSFER_BYTES
+    private val wifiMaxBytes = FileTransferManager.MAX_WIFI_TRANSFER_BYTES
+    private val hotspotMaxBytes = FileTransferManager.MAX_HOTSPOT_TRANSFER_BYTES
 
     @Test
-    fun `validateUploadFileSize rejects missing invalid non-positive and oversized headers`() {
+    fun `validateUploadFileSize rejects missing invalid non-positive and network-specific oversized headers`() {
         assertEquals(UploadSizeValidation.Invalid(411, "X-File-Size header is required"), validateUploadFileSize(null))
         assertEquals(UploadSizeValidation.Invalid(411, "X-File-Size header is required"), validateUploadFileSize(""))
         assertEquals(UploadSizeValidation.Invalid(411, "X-File-Size header is required"), validateUploadFileSize("   "))
@@ -29,14 +30,30 @@ class UploadValidationAndBoundsTest {
         assertEquals(UploadSizeValidation.Invalid(400, "X-File-Size must be greater than 0"), validateUploadFileSize("0"))
         assertEquals(UploadSizeValidation.Invalid(400, "X-File-Size must be greater than 0"), validateUploadFileSize("-42"))
 
+        // Default / Shared Wi-Fi cap: 5 GB allowed, 5 GB + 1 rejected
         assertEquals(
             UploadSizeValidation.Invalid(413, "file exceeds 5GB limit"),
-            validateUploadFileSize((maxBytes + 1L).toString())
+            validateUploadFileSize((wifiMaxBytes + 1L).toString())
+        )
+        assertEquals(UploadSizeValidation.Valid(wifiMaxBytes), validateUploadFileSize(wifiMaxBytes.toString()))
+
+        // Direct Hotspot cap: 14 GB and 15 GB allowed, 15 GB + 1 rejected
+        val fourteenGb = 14L * 1024L * 1024L * 1024L
+        assertEquals(
+            UploadSizeValidation.Valid(fourteenGb),
+            validateUploadFileSize(fourteenGb.toString(), maxTransferBytes = hotspotMaxBytes)
+        )
+        assertEquals(
+            UploadSizeValidation.Valid(hotspotMaxBytes),
+            validateUploadFileSize(hotspotMaxBytes.toString(), maxTransferBytes = hotspotMaxBytes)
+        )
+        assertEquals(
+            UploadSizeValidation.Invalid(413, "file exceeds 15GB limit"),
+            validateUploadFileSize((hotspotMaxBytes + 1L).toString(), maxTransferBytes = hotspotMaxBytes)
         )
 
         assertEquals(UploadSizeValidation.Valid(1L), validateUploadFileSize("1"))
         assertEquals(UploadSizeValidation.Valid(1024L), validateUploadFileSize(" 1024 "))
-        assertEquals(UploadSizeValidation.Valid(maxBytes), validateUploadFileSize(maxBytes.toString()))
     }
 
     @Test
